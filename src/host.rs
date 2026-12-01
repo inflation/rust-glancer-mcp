@@ -83,6 +83,9 @@ impl Live {
         state.0 += 1;
         state.1 = Some(value.clone());
     }
+    pub fn has_status(&self) -> bool {
+        self.indexing.lock().unwrap().1.is_some()
+    }
     pub fn indexing_busy(&self) -> bool {
         self.indexing
             .lock()
@@ -133,6 +136,7 @@ impl Drop for Waiting<'_> {
 #[derive(Default)]
 pub struct Host {
     workers: AtomicUsize,
+    rejecting: AtomicBool,
     stopping: AtomicBool,
     sessions: Mutex<HashMap<(PathBuf, crate::request::AnalysisEnv), Arc<Slot>>>,
 }
@@ -231,15 +235,31 @@ impl Host {
         // accept() runs on a single listener; workers release their slots on exit.
         if self.workers.fetch_add(1, Ordering::Relaxed) >= MAX_WORKERS {
             self.workers.fetch_sub(1, Ordering::Relaxed);
-            if platform::prepare_server(&stream).is_ok() {
-                let budget = Request::new(Duration::from_millis(25), || false);
-                let mut io = TimedIo {
-                    stream: &mut stream,
-                    ctx: &budget,
-                };
-                if write_frame(&mut io, br#"{"error":"shared host busy; retry request"}"#).is_ok() {
-                    // Give the peer time to finish writing and read the rejection before close.
-                    let _ = std::io::copy(&mut io, &mut std::io::sink());
+            if !self.rejecting.swap(true, Ordering::AcqRel) {
+                let host = self.clone();
+                if thread::Builder::new()
+                    .spawn(move || {
+                        if platform::prepare_server(&stream).is_ok() {
+                            let budget = Request::new(Duration::from_millis(25), || false);
+                            let mut io = TimedIo {
+                                stream: &mut stream,
+                                ctx: &budget,
+                            };
+                            if write_frame(
+                                &mut io,
+                                br#"{"error":"shared host busy; retry request"}"#,
+                            )
+                            .is_ok()
+                            {
+                                // Give the peer time to finish writing and read the rejection before close.
+                                let _ = std::io::copy(&mut io, &mut std::io::sink());
+                            }
+                        }
+                        host.rejecting.store(false, Ordering::Release);
+                    })
+                    .is_err()
+                {
+                    self.rejecting.store(false, Ordering::Release);
                 }
             }
             return;
@@ -261,10 +281,13 @@ impl Host {
         platform::prepare_server(&stream)?;
         let stopped = || self.stopping.load(Ordering::Acquire);
         let transport = Request::until(deadline, stopped);
-        let args = receive(&mut TimedIo {
-            stream: &mut stream,
-            ctx: &transport,
-        })?;
+        let args = crate::ipc::receive_limited(
+            &mut TimedIo {
+                stream: &mut stream,
+                ctx: &transport,
+            },
+            crate::ipc::MAX_REQUEST,
+        )?;
         let mut ctx = Request::from_wire(&transport, args["_expires"].as_u64(), || {
             stopped() || platform::cancelled(&stream)
         });

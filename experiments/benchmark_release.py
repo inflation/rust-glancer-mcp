@@ -1,10 +1,12 @@
 """Run the release workspace benchmarks against pinned, locally prepared upstream checkouts."""
 
 import argparse
-from contextlib import ExitStack
+from contextlib import ExitStack, contextmanager
 from dataclasses import dataclass
 import hashlib
 import json
+import os
+import threading
 from pathlib import Path
 import subprocess
 import tempfile
@@ -21,6 +23,7 @@ class Project:
     import_name: str
     marker: str
     symbol: str
+    definition_file: str
     submodules: tuple[str, ...] = ()
 
 
@@ -32,6 +35,7 @@ PROJECTS = {
         "ide_db",
         "RootDatabase::new(lru_capacity)",
         "RootDatabase",
+        "src/lib.rs",
     ),
     "cargo": Project(
         "c24e1064277fe51ab72011e2612e556ac56addf7",
@@ -40,6 +44,7 @@ PROJECTS = {
         "cargo_util",
         "pub use cargo_util::ProcessBuilder;",
         "ProcessBuilder",
+        "src/process_builder.rs",
     ),
     "rust": Project(
         "29483883eed69d5fb4db01964cdf2af4d86e9cb2",
@@ -48,6 +53,7 @@ PROJECTS = {
         "rustc_data_structures",
         "use rustc_data_structures::stable_hasher::HashingControls;",
         "HashingControls",
+        "src/stable_hasher.rs",
         ("library/backtrace", "library/stdarch", "src/tools/cargo"),
     ),
 }
@@ -87,13 +93,77 @@ def position(path, marker, symbol):
     )
 
 
-def run(root, project, bridge, engine, samples, trials):
+@contextmanager
+def engine_trace(directory, trial):
+    if directory is None:
+        yield {}, None
+        return
+    directory.mkdir(parents=True, exist_ok=True)
+    reader_fd, writer_fd = os.pipe()
+    with (
+        os.fdopen(reader_fd, "rb") as reader,
+        os.fdopen(writer_fd, "wb") as writer,
+        (directory / f"trial-{trial}-engine.jsonl").open("w") as output,
+        (directory / f"trial-{trial}-requests.jsonl").open("w") as requests,
+    ):
+
+        def drain():
+            for line in reader:
+                timestamp = time.monotonic_ns()
+                try:
+                    event = json.loads(line)
+                except (ValueError, UnicodeError):
+                    event = {"stderr": line.decode(errors="replace").rstrip()}
+                output.write(json.dumps({"at_ns": timestamp, "event": event}) + "\n")
+
+        thread = threading.Thread(target=drain)
+        thread.start()
+        try:
+            yield (
+                dict(
+                    stderr=writer,
+                    log_filter="warn,rg_lsp_engine::engine=debug,rg_lsp_server::project_watcher=debug,rg_project::indexing::initial=debug",
+                ),
+                requests,
+            )
+        finally:
+            writer.close()
+            thread.join()
+
+
+def await_quiet(client, workspace):
+    # The native watcher debounces for 300 ms and settles for 600 ms. A single
+    # ready status immediately after writing can precede both notifications.
+    start = quiet_since = time.monotonic()
+    while time.monotonic() - start < 90:
+        reply = client(dict(workspace=str(workspace), operation="status"))
+        if reply.get("isError"):
+            raise RuntimeError(reply)
+        status = reply["structuredContent"]
+        index = status["indexing"] or {}
+        now = time.monotonic()
+        if not (
+            status["running"] and index.get("quiescent") and index.get("health") == "ok"
+        ):
+            quiet_since = now
+        elif now - quiet_since >= 1.2:
+            return
+        time.sleep(0.1)
+    raise TimeoutError(f"Workspace did not settle: {workspace}")
+
+
+def run(root, project, bridge, engine, samples, trials, trace_dir=None):
     elapsed = {}
 
     def measure(label, client, workspace, operation, verify, params):
-        start = time.perf_counter_ns()
+        start = time.monotonic_ns()
         reply = client(dict(workspace=str(workspace), operation=operation, **params))
-        duration = (time.perf_counter_ns() - start) / 1e6
+        end = time.monotonic_ns()
+        duration = (end - start) / 1e6
+        if requests is not None:
+            requests.write(
+                json.dumps(dict(label=label, start_ns=start, end_ns=end)) + "\n"
+            )
         if reply.get("isError"):
             raise RuntimeError(reply)
         result = reply["structuredContent"]["result"]
@@ -109,15 +179,27 @@ def run(root, project, bridge, engine, samples, trials):
         source = member / "src/lib.rs"
         dependency = workspace / project.dependency / "src/lib.rs"
         target = position(source, project.marker, project.symbol)
-        prefix = dependency.parent.as_uri() + "/"
+        declaration = (
+            workspace / project.dependency / project.definition_file
+        ).resolve()
+        point = position(declaration, f"pub struct {project.symbol}", project.symbol)
+        name_start = {"line": point["line"] - 1, "character": point["column"] - 1}
+        name_end = dict(
+            name_start, character=name_start["character"] + len(project.symbol)
+        )
 
         def definition(result):
             locations = result if isinstance(result, list) else [result]
-            return any(
-                isinstance(loc, dict)
-                and loc.get("uri", loc.get("targetUri", "")).startswith(prefix)
-                for loc in locations
-            )
+            for loc in locations:
+                if (
+                    not isinstance(loc, dict)
+                    or loc.get("uri", loc.get("targetUri")) != declaration.as_uri()
+                ):
+                    continue
+                span = loc.get("targetSelectionRange", loc.get("range", {}))
+                if span.get("start") == name_start and span.get("end") == name_end:
+                    return True
+            return False
 
         caller = f"fn bridge_benchmark_caller() {{ let _ = {project.import_name}::bridge_benchmark_type(); }}"
         with source.open("a") as out:
@@ -142,7 +224,10 @@ def run(root, project, bridge, engine, samples, trials):
         for trial in range(trials):
             save("u8")
             with ExitStack() as stack:
-                client = launch(bridge, engine, tmp / f"runtime-{trial}", stack)
+                options, requests = stack.enter_context(engine_trace(trace_dir, trial))
+                client = launch(
+                    bridge, engine, tmp / f"runtime-{trial}", stack, **options
+                )
                 measure(
                     "cold_definition",
                     client,
@@ -169,26 +254,37 @@ def run(root, project, bridge, engine, samples, trials):
                             lambda value: project.symbol in str(value),
                             target,
                         )
+                cases = ("fixture_only", "dependency_only", "overlap")
+                fixture_version = dep_version = 0
                 for i in range(samples):
-                    unrelated.write_text(f"pub const VALUE: usize = {i};\n")
-                    measure(
-                        "unrelated_edit_definition",
-                        client,
-                        workspace,
-                        "definition",
-                        definition,
-                        target,
-                    )
-                    kind = ("u16", "u32")[i % 2]
-                    save(kind)
-                    measure(
-                        "saved_dependency_hover",
-                        client,
-                        member,
-                        "hover",
-                        lambda value: kind in str(value),
-                        edit_target,
-                    )
+                    for j in range(len(cases)):
+                        case = cases[(trial + i + j) % len(cases)]
+                        await_quiet(client, workspace)
+                        if case != "fixture_only":
+                            kind = ("u16", "u32")[dep_version % 2]
+                            dep_version += 1
+                            save(kind)
+                            measure(
+                                f"{case}_hover",
+                                client,
+                                member,
+                                "hover",
+                                lambda value: kind in str(value),
+                                edit_target,
+                            )
+                        if case != "dependency_only":
+                            fixture_version += 1
+                            unrelated.write_text(
+                                f"pub const VALUE: usize = {fixture_version};\n"
+                            )
+                        measure(
+                            f"{case}_definition",
+                            client,
+                            workspace,
+                            "definition",
+                            definition,
+                            target,
+                        )
     return {
         name: dict(samples_ms=values, **percentiles(values))
         for name, values in elapsed.items()
@@ -209,6 +305,11 @@ if __name__ == "__main__":
     )
     parser.add_argument("--samples", type=int, default=10)
     parser.add_argument("--trials", type=int, default=3)
+    parser.add_argument(
+        "--trace-dir",
+        type=Path,
+        help="Record timestamped upstream events and matched request windows",
+    )
     args = parser.parse_args()
     if min(args.samples, args.trials) < 1:
         parser.error("samples and trials must be positive")
@@ -216,6 +317,7 @@ if __name__ == "__main__":
     report = dict(
         bridge_sha256=binary_id(bridge),
         engine_sha256=binary_id(engine),
+        trace_enabled=args.trace_dir is not None,
         engine_version=subprocess.check_output(
             [engine, "--version"], text=True
         ).strip(),
@@ -231,6 +333,14 @@ if __name__ == "__main__":
             rustc=subprocess.check_output(
                 ["rustc", "-Vv"], cwd=root, text=True
             ).strip(),
-            timings_ms=run(root, project, bridge, engine, args.samples, args.trials),
+            timings_ms=run(
+                root,
+                project,
+                bridge,
+                engine,
+                args.samples,
+                args.trials,
+                args.trace_dir / name if args.trace_dir else None,
+            ),
         )
     args.output.write_text(json.dumps(report, indent=2) + "\n")

@@ -4,6 +4,7 @@ import contextlib
 import json
 import os
 from pathlib import Path
+from concurrent.futures import ThreadPoolExecutor, TimeoutError as FutureTimeout
 import shlex
 import shutil
 import subprocess
@@ -23,12 +24,24 @@ def client(binary, env):
         encoding="utf-8",
     )
 
-    def rpc(method, params):
+    worker = ThreadPoolExecutor(max_workers=1)
+
+    def exchange(method, params):
         proc.stdin.write(
             json.dumps(dict(jsonrpc="2.0", id=1, method=method, params=params)) + "\n"
         )
         proc.stdin.flush()
-        return json.loads(proc.stdout.readline())["result"]
+        line = proc.stdout.readline()
+        if not line:
+            raise RuntimeError(f"MCP closed stdout during {method}")
+        return json.loads(line)["result"]
+
+    def rpc(method, params):
+        try:
+            return worker.submit(exchange, method, params).result(timeout=100)
+        except FutureTimeout as exc:
+            proc.kill()
+            raise TimeoutError(f"MCP {method} timed out") from exc
 
     try:
         rpc(
@@ -45,8 +58,16 @@ def client(binary, env):
             "tools/call", {"name": "inspect_rust", "arguments": args}
         )
     finally:
-        proc.stdin.close()
-        proc.wait(timeout=10)
+        worker.shutdown(wait=True)
+        try:
+            proc.stdin.close()
+        except BrokenPipeError:
+            pass
+        try:
+            proc.wait(timeout=10)
+        except subprocess.TimeoutExpired:
+            proc.kill()
+            proc.wait()
 
 
 def run(binary, tmp):

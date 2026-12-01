@@ -46,6 +46,7 @@ struct Snapshot {
     foreign: BTreeSet<PathBuf>,
     edges: BTreeMap<PathBuf, BTreeMap<ModuleContext, Children>>,
     external_modules: BTreeMap<PathBuf, Option<PathBuf>>,
+    target_layouts: BTreeMap<PathBuf, Vec<PathBuf>>,
     linked_layouts: BTreeMap<PathBuf, Vec<PathBuf>>,
     module_links: BTreeMap<PathBuf, Option<PathBuf>>,
     #[cfg(all(target_os = "linux", feature = "source-watch"))]
@@ -147,14 +148,7 @@ impl Sources {
             .is_some_and(|p| self.snapshot.foreign.contains(p))
     }
     pub fn external_source(&self, path: &Path) -> bool {
-        if self.is_rust_source(path) {
-            return true;
-        }
-        self.snapshot
-            .module_links
-            .values()
-            .flatten()
-            .any(|target| path == target || (self.tracks(path) && path.starts_with(target)))
+        self.is_rust_source(path)
     }
 
     fn module_target(link: &Path) -> Option<PathBuf> {
@@ -173,7 +167,7 @@ impl Sources {
         let caches = crate::cargo_project::cache_roots(&self.workspace, ctx)?;
         let mut dirs: Vec<_> = self.roots.iter().cloned().collect();
         let mut seen = BTreeSet::new();
-        let mut source_dirs: BTreeSet<PathBuf> = self
+        let source_dirs: BTreeSet<PathBuf> = self
             .extra_sources
             .iter()
             .filter_map(|p| dunce::canonicalize(p.parent()?).ok())
@@ -288,11 +282,6 @@ impl Sources {
                     // watched tree without any event on the link's own parent.
                     let target = Self::module_target(&path);
                     next.module_links.insert(path.clone(), target.clone());
-                    if let Some(target) = target.filter(|p| p.is_dir()) {
-                        source_dirs.insert(target.clone());
-                        dirs.push(target);
-                        continue;
-                    }
                 }
                 if kind.is_dir() {
                     dirs.push(path);
@@ -308,8 +297,11 @@ impl Sources {
         // metadata yet. Its first target can appear
         // outside every watched source directory without a local event.
         for root in &self.roots {
-            if let Ok((targets, true)) = crate::workspace::inferred_targets(root, true) {
-                next.linked_layouts.insert(root.clone(), targets);
+            if let Ok((targets, linked)) = crate::workspace::inferred_targets(root, true) {
+                if linked {
+                    next.linked_layouts.insert(root.clone(), targets.clone());
+                }
+                next.target_layouts.insert(root.clone(), targets);
             }
         }
         for path in &self.graph_files {
@@ -723,7 +715,8 @@ impl Sources {
             self.snapshot.reconciled = None;
         }
         let next = self.scan(ctx)?;
-        if next.graph != self.snapshot.graph
+        if next.target_layouts != self.snapshot.target_layouts
+            || next.graph != self.snapshot.graph
             || next.module_links != self.snapshot.module_links
             || next.linked_layouts != self.snapshot.linked_layouts
         {

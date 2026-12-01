@@ -109,7 +109,12 @@ with tempfile.TemporaryDirectory(dir="/tmp") as tmp:
         result.check_returncode()
         assert json.loads(result.stdout)["result"]["uri"].endswith("/src/lib.rs")
         for op in ["completion_resolve", "prepare_rename", "hover"]:
-            reply = request(op)
+            args = (
+                ("--item", "{}")
+                if op == "completion_resolve"
+                else ("--file", "src/lib.rs")
+            )
+            reply = request(op, *args)
             assert reply.returncode and "unavailable: missing" in reply.stderr, reply
     finally:
         os.kill(pid, signal.SIGTERM)

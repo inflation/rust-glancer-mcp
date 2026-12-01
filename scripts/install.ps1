@@ -31,7 +31,10 @@ try {
     if ($LASTEXITCODE -ne 0) { throw 'Invalid bridge executable' }
     $user = [Security.Principal.WindowsIdentity]::GetCurrent()
     $task = "Codex Rust Glancer $($user.User.Value)"
-    $release = Join-Path $dest ("versions/" + [guid]::NewGuid())
+    $releaseKey = (Get-FileHash $bridge).Hash + "-" + (Get-FileHash $builtEngine).Hash
+    $release = Join-Path $dest ("versions/" + $releaseKey)
+    $previousPointer = Join-Path $dest 'previous-release.path'
+    $createdRelease = $false
     $pointer = Join-Path $dest 'rust-glancer-active.path'
     $encoding = New-Object System.Text.UTF8Encoding($false)
     $changes = New-Object System.Collections.ArrayList
@@ -51,12 +54,24 @@ try {
             [void]$changes.Add(@{Path=$path; Backup=$backup})
         } finally { if ([IO.File]::Exists($stage)) { [IO.File]::Delete($stage) } }
     }
+    $published = $false
     $stopped = $false
     try {
-        New-Item -Type Directory -Force $release | Out-Null
         $active = Join-Path $release 'rust-glancer-mcp.exe'
-        Copy-Item -LiteralPath $bridge -Destination $active
-        Copy-Item -LiteralPath $builtEngine -Destination $release
+        if (![IO.Directory]::Exists($release)) {
+            New-Item -Type Directory -Force $release | Out-Null
+            $createdRelease = $true
+            Copy-Item -LiteralPath $bridge -Destination $active
+            Copy-Item -LiteralPath $builtEngine -Destination $release
+            [IO.File]::WriteAllText((Join-Path $release '.lease'), '')
+        }
+        if ([IO.File]::Exists($pointer)) {
+            $wasActive = [IO.File]::ReadAllText($pointer)
+            if ($wasActive -ne $active) {
+                [IO.File]::WriteAllText("$tmp/previous", (Split-Path -Parent $wasActive), $encoding)
+                Publish-File "$tmp/previous" $previousPointer
+            }
+        }
         [IO.File]::WriteAllText("$tmp/location", $pointer, $encoding)
         [IO.File]::WriteAllText("$tmp/active", $active, $encoding)
 
@@ -90,6 +105,7 @@ try {
         Publish-File "$tmp/active" $pointer
         if ($stopped) { Stop-ScheduledTask -InputObject $prior }
         Register-ScheduledTask -TaskName $task -Action $action -Settings $settings -Principal $principal -Force | Out-Null
+        $published = $true
     } catch {
         for ($i=$changes.Count-1; $i -ge 0; $i--) {
             $change = $changes[$i]
@@ -97,9 +113,22 @@ try {
             else { [IO.File]::Delete($change.Path) }
         }
         if ($stopped) { Start-ScheduledTask -TaskName $task }
-        Remove-Item -LiteralPath $release -Recurse -Force -ErrorAction SilentlyContinue
+        if ($createdRelease) { Remove-Item -LiteralPath $release -Recurse -Force -ErrorAction SilentlyContinue }
         throw
-    } finally { $lock.Dispose() }
+    } finally {
+        try {
+            if ($published) {
+                $previous = if ([IO.File]::Exists($previousPointer)) { [IO.File]::ReadAllText($previousPointer) }
+                foreach ($dir in Get-ChildItem -Directory -LiteralPath (Join-Path $dest 'versions')) {
+                    if (($dir.Attributes -band [IO.FileAttributes]::ReparsePoint) -or $dir.Name -notmatch '^[A-F0-9]{64}-[A-F0-9]{64}$' -or $dir.FullName -eq $release -or $dir.FullName -eq $previous) { continue }
+                    try {
+                        $lease = [IO.File]::Open((Join-Path $dir.FullName '.lease'), 'Open', 'ReadWrite', 'Delete')
+                        try { Remove-Item -LiteralPath $dir.FullName -Recurse -Force } finally { $lease.Dispose() }
+                    } catch [IO.IOException] { continue }
+                }
+            }
+        } catch { Write-Warning "Release activated. Cleanup deferred: $_" } finally { $lock.Dispose() }
+    }
     foreach ($change in $changes) { if ($change.Backup) { [IO.File]::Delete($change.Backup) } }
     $legacyLocation = Join-Path $dest 'rust-glancer-launcher.location'
     $legacy = Join-Path $dest 'rust-glancer-bridge.exe'

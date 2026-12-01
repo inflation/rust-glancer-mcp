@@ -10,7 +10,7 @@ use crate::{
 use anyhow::{Context, Result, anyhow, bail, ensure};
 use serde_json::{Value, json};
 use std::{
-    collections::BTreeMap,
+    collections::{BTreeMap, VecDeque},
     env,
     io::{BufRead, BufReader, Write},
     path::{Path, PathBuf},
@@ -119,6 +119,7 @@ pub struct Engine {
     caps: Value,
     primed: bool,
     sources: Sources,
+    recent: VecDeque<PathBuf>,
     docs: BTreeMap<PathBuf, (u64, String)>,
 }
 impl Drop for Engine {
@@ -139,7 +140,11 @@ impl Engine {
             "rust-glancer"
         };
         let bundled = env::current_exe()?.with_file_name(name);
-        let bin = env::var_os("RUST_GLANCER_PATH")
+        let bin = ctx
+            .analysis
+            .get("RUST_GLANCER_PATH")
+            .cloned()
+            .or_else(|| env::var_os("RUST_GLANCER_PATH"))
             .map(PathBuf::from)
             .unwrap_or_else(|| {
                 if bundled.is_file() {
@@ -228,6 +233,7 @@ impl Engine {
             primed: false,
             sources,
             docs: BTreeMap::new(),
+            recent: VecDeque::new(),
         };
         let uri = file_uri(root)?;
         let params = json!({
@@ -346,32 +352,82 @@ impl Engine {
             )
         })
     }
+    fn sync_open_close(&self) -> bool {
+        let sync = &self.caps["textDocumentSync"];
+        sync["openClose"] == true || sync.as_u64().is_some_and(|kind| kind != 0)
+    }
     fn sync_text(&mut self, ctx: &Request<'_>, path: &Path, text: String) -> Result<String> {
         let uri = file_uri(path)?;
-        let version = if let Some((v, old)) = self.docs.get(path) {
-            if old == &text {
-                return Ok(uri);
+        let sync = &self.caps["textDocumentSync"];
+        let kind = sync
+            .as_u64()
+            .or_else(|| sync["change"].as_u64())
+            .unwrap_or(0);
+        self.recent.retain(|p| p != path);
+        self.recent.push_back(path.into());
+        if self.docs.get(path).is_some_and(|(_, old)| old == &text) {
+            return Ok(uri);
+        }
+        let save = &sync["save"];
+        let save_params = if save == true || save.is_object() {
+            let mut params = json!({"textDocument":{"uri":uri}});
+            if save["includeText"] == true {
+                params["text"] = json!(text);
             }
-            let n = v + 1;
-            self.notify(
-                ctx,
-                "textDocument/didChange",
-                json!({"textDocument":{"uri":uri,"version":n},"contentChanges":[{"text":text}]}),
-            )?;
-            n
+            Some(params)
         } else {
-            self.notify(
-                ctx,
-                "textDocument/didOpen",
-                json!({"textDocument":{"uri":uri,"languageId":"rust","version":1,"text":text}}),
-            )?;
+            None
+        };
+        let version = if let Some((v, old)) = self.docs.get(path) {
+            let version = v + 1;
+            if kind != 0 {
+                let mut edit = json!({"text":text});
+                if kind == 2 {
+                    let mut line = 0usize;
+                    let mut character = 0usize;
+                    let mut chars = old.chars().peekable();
+                    while let Some(c) = chars.next() {
+                        if matches!(c, '\r' | '\n') {
+                            if c == '\r' && chars.peek() == Some(&'\n') {
+                                chars.next();
+                            }
+                            line += 1;
+                            character = 0;
+                        } else {
+                            character += c.len_utf16();
+                        }
+                    }
+                    edit["range"] = json!({"start":{"line":0,"character":0},"end":{"line":line,"character":character}});
+                }
+                self.notify(
+                    ctx,
+                    "textDocument/didChange",
+                    json!({"textDocument":{"uri":uri,"version":version},"contentChanges":[edit]}),
+                )?;
+            }
+            version
+        } else {
+            if self.sync_open_close() {
+                self.notify(
+                    ctx,
+                    "textDocument/didOpen",
+                    json!({"textDocument":{"uri":uri,"languageId":"rust","version":1,"text":text}}),
+                )?;
+            }
             1
         };
-        self.notify(
-            ctx,
-            "textDocument/didSave",
-            json!({"textDocument":{"uri":uri},"text":text}),
-        )?;
+        if let Some(params) = save_params {
+            self.notify(ctx, "textDocument/didSave", params)?;
+        }
+        if self.recent.len() > 64
+            && let Some(index) = self
+                .recent
+                .iter()
+                .position(|p| Some(p) != self.sources.workspace_target.as_ref() && p != path)
+            && let Some(old) = self.recent.remove(index)
+        {
+            self.close(ctx, &old)?;
+        }
         self.docs.insert(path.into(), (version, text));
         Ok(uri)
     }
@@ -429,14 +485,17 @@ impl Engine {
                 Err(_) => {}
             }
         }
-        Ok(refreshed)
+        Ok(refreshed.filter(|_| requested.is_some_and(|p| self.docs.contains_key(p))))
     }
     fn close(&mut self, ctx: &Request<'_>, path: &Path) -> Result<()> {
-        self.notify(
-            ctx,
-            "textDocument/didClose",
-            json!({"textDocument":{"uri":file_uri(path)?}}),
-        )?;
+        if self.sync_open_close() {
+            self.notify(
+                ctx,
+                "textDocument/didClose",
+                json!({"textDocument":{"uri":file_uri(path)?}}),
+            )?;
+        }
+        self.recent.retain(|p| p != path);
         self.docs.remove(path);
         Ok(())
     }
@@ -460,7 +519,9 @@ impl Engine {
         // Source discovery already asked Cargo for this generation's workspace.
         // If the target disappeared or was unreadable, ask Cargo for alternatives.
         if let Some(path) = self.sources.workspace_target.clone() {
-            if dunce::canonicalize(&path).is_ok_and(|p| !p.starts_with(root)) {
+            if self.sync_open_close()
+                && dunce::canonicalize(&path).is_ok_and(|p| !p.starts_with(root))
+            {
                 // An external document needs an active workspace engine. Opening
                 // the real manifest gives upstream an unambiguous workspace route.
                 let manifest = root.join("Cargo.toml");
@@ -601,7 +662,14 @@ impl Engine {
                     if !retry_empty || !empty || stable || attempt >= 12 {
                         return Ok(crate::host::wrap_result(v));
                     }
-                    timed(&ctx.retry_wait, || self.wait_for_index(ctx))?;
+                    if !self.live.has_status() {
+                        if attempt >= 2 {
+                            return Ok(crate::host::wrap_result(v));
+                        }
+                        timed(&ctx.retry_wait, || ctx.pause(Duration::from_millis(75)))?;
+                    } else {
+                        timed(&ctx.retry_wait, || self.wait_for_index(ctx))?;
+                    }
                     continue;
                 }
                 Err(e) => {
@@ -631,12 +699,7 @@ impl Engine {
                             .collect();
                         if !paths.is_empty() {
                             for path in &paths {
-                                self.notify(
-                                    ctx,
-                                    "textDocument/didClose",
-                                    json!({"textDocument":{"uri":file_uri(path)?}}),
-                                )?;
-                                self.docs.remove(path);
+                                self.close(ctx, path)?;
                             }
                             timed(&ctx.retry_wait, || ctx.pause(Duration::from_secs(1)))?;
                             for path in paths {

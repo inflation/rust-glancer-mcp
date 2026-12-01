@@ -5,18 +5,23 @@ use serde_json::Value;
 use std::io::{self, Read, Write};
 pub const MAX_FRAME: usize = 128 * 1024 * 1024;
 
+// At 64 admitted workers this caps concurrent incoming frame storage at 128 MiB.
+pub(crate) const MAX_REQUEST: usize = 2 * 1024 * 1024;
 pub(crate) fn receive(stream: &mut impl Read) -> Result<Value> {
+    receive_limited(stream, MAX_FRAME)
+}
+pub(crate) fn receive_limited(stream: &mut impl Read, limit: usize) -> Result<Value> {
     let mut prefix = [0; 4];
     stream.read_exact(&mut prefix)?;
     let size = u32::from_le_bytes(prefix) as usize;
-    ensure!(size <= MAX_FRAME, "bridge frame exceeds 128 MiB");
+    ensure!(size <= limit, "bridge frame exceeds {limit} bytes");
     let mut body = vec![0; size];
     stream.read_exact(&mut body)?;
     Ok(serde_json::from_slice(&body)?)
 }
 pub(crate) fn send(stream: &mut impl Write, value: &Value) -> Result<()> {
     let data = serde_json::to_vec(value)?;
-    ensure!(data.len() <= MAX_FRAME, "bridge frame exceeds 128 MiB");
+    ensure!(data.len() <= MAX_REQUEST, "bridge request exceeds 2 MiB");
     write_frame(stream, &data)
 }
 
@@ -98,6 +103,16 @@ impl<S: Write> Write for TimedIo<'_, S> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn oversized_request_is_rejected_from_its_prefix() {
+        let prefix = (MAX_REQUEST as u32 + 1).to_le_bytes();
+        assert!(
+            receive_limited(&mut prefix.as_slice(), MAX_REQUEST)
+                .unwrap_err()
+                .to_string()
+                .contains("frame exceeds")
+        );
+    }
     #[test]
     fn oversized_response_is_a_complete_error_frame() -> Result<()> {
         let mut wire = Vec::new();

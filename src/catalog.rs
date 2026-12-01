@@ -241,13 +241,23 @@ pub fn validate(a: &Value) -> Result<()> {
     for (key, value) in a.as_object().context("arguments must be an object")? {
         let valid = match schema["properties"][key]["type"].as_str() {
             Some("string") => value.is_string(),
-            Some("integer") => value.is_u64(),
+            Some("integer") => value
+                .as_u64()
+                .is_some_and(|n| (1..=0x8000_0000).contains(&n)),
             Some("object") => value.is_object(),
             _ => bail!("unknown argument {key}"),
         };
         ensure!(valid, "invalid type for {key}");
     }
-    operation(a)?;
+    let op = operation(a)?;
+    ensure!(
+        a["workspace"].as_str().is_some_and(|s| !s.is_empty()),
+        "workspace required"
+    );
+    if !op.method.is_empty() {
+        let file = a["file"].as_str().filter(|s| !s.is_empty());
+        params(op, a, file)?;
+    }
     Ok(())
 }
 

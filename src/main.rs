@@ -27,6 +27,19 @@ fn help() {
     }
 }
 fn run() -> Result<()> {
+    let lease = env::current_exe()?.with_file_name(".lease");
+    let _release = if lease
+        .parent()
+        .and_then(std::path::Path::parent)
+        .is_some_and(|dir| dir.ends_with("versions"))
+        && lease.is_file()
+    {
+        let file = std::fs::File::open(lease)?;
+        file.lock_shared()?;
+        Some(file)
+    } else {
+        None
+    };
     #[cfg(unix)]
     platform::remember_executable()?;
     #[cfg(windows)]

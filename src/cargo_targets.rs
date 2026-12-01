@@ -12,6 +12,29 @@ pub fn configured(root: &Path, ctx: &Request<'_>) -> Result<Vec<String>> {
         return Ok(vec![target.to_owned()]);
     }
     let mut targets = Vec::new();
+    for config in configs(root, ctx)? {
+        if let Some(value) = config.get("build").and_then(|v| v.get("target")) {
+            if let Some(target) = value.as_str() {
+                if targets.is_empty() {
+                    targets.push(target.to_owned());
+                }
+                return Ok(targets);
+            }
+            if let Some(list) = value.as_array() {
+                targets.extend(list.iter().filter_map(|v| v.as_str().map(str::to_owned)));
+            }
+        }
+    }
+    targets.sort_unstable();
+    targets.dedup();
+    if targets.is_empty() {
+        targets.push("host-tuple".into());
+    }
+    Ok(targets)
+}
+
+pub fn configs(root: &Path, ctx: &Request<'_>) -> Result<Vec<toml::Table>> {
+    let mut configs = Vec::new();
     let mut seen = HashSet::new();
     // Inspect higher-priority files first. Cargo prefers the extensionless
     // spelling if both files exist in one directory.
@@ -43,17 +66,6 @@ pub fn configured(root: &Path, ctx: &Request<'_>) -> Result<Vec<String>> {
             else {
                 continue;
             };
-            if let Some(value) = config.get("build").and_then(|v| v.get("target")) {
-                if let Some(target) = value.as_str() {
-                    if targets.is_empty() {
-                        targets.push(target.to_owned());
-                    }
-                    return Ok(targets);
-                }
-                if let Some(list) = value.as_array() {
-                    targets.extend(list.iter().filter_map(|v| v.as_str().map(str::to_owned)));
-                }
-            }
             // Later includes take precedence over earlier includes.
             if let Some(includes) = config.get("include").and_then(|v| v.as_array()) {
                 pending.extend(
@@ -63,12 +75,8 @@ pub fn configured(root: &Path, ctx: &Request<'_>) -> Result<Vec<String>> {
                         .map(|p| base.join(p)),
                 );
             }
+            configs.push(config);
         }
     }
-    targets.sort_unstable();
-    targets.dedup();
-    if targets.is_empty() {
-        targets.push("host-tuple".into());
-    }
-    Ok(targets)
+    Ok(configs)
 }

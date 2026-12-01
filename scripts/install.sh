@@ -9,6 +9,7 @@ case "$(uname -s)/$(uname -m)" in
     Darwin/x86_64) target=x86_64-apple-darwin ;;
     *) echo "Unsupported engine target: $(uname -sm)" >&2; exit 1 ;;
 esac
+python3 -c 'import sys; sys.exit("Python 3.8 or newer is required for installation" if sys.version_info < (3, 8) else 0)'
 scratch=$(mktemp -d)
 trap 'rm -rf -- "$scratch"' EXIT
 if [[ ! -d "$(rustc --print sysroot)/lib/rustlib/src/rust/library" ]]; then rustup component add rust-src; fi

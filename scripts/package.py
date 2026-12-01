@@ -1,5 +1,6 @@
 """Regenerate the standalone installer and its Cloud setup payload from the crate."""
 
+import argparse
 import base64
 import gzip
 import io
@@ -26,7 +27,13 @@ def publish(path, contents):
 
 
 root = Path(__file__).resolve().parents[1]
-tools = root.parent / ".dev-tools"
+parser = argparse.ArgumentParser(description=__doc__)
+parser.add_argument("--output", type=Path, default=Path("install-rust-glancer.sh"))
+parser.add_argument(
+    "--cloud-tools", type=Path, help="Also update this existing Cloud setup directory"
+)
+args = parser.parse_args()
+tools = args.cloud_tools
 buf = io.BytesIO()
 with tarfile.open(fileobj=buf, mode="w") as tar:
     for p in sorted(
@@ -35,6 +42,7 @@ with tarfile.open(fileobj=buf, mode="w") as tar:
             root / "Cargo.lock",
             root / "scripts/install.sh",
             root / "scripts/publish.sh",
+            root / "scripts/publish.py",
             root / "scripts/rust-language-id.patch",
             *(root / "src").rglob("*.rs"),
         ]
@@ -56,7 +64,9 @@ base64 "${decode[@]}" <<'RUST_SOURCE' | tar -xz -C "$src"
     + "\n".join(textwrap.wrap(payload, 88))
     + '\nRUST_SOURCE\nbash "$src/scripts/install.sh" "$src"\n'
 )
-publish(tools / "install-rust-glancer.sh", installer)
+if tools is None:
+    publish(args.output, installer)
+    raise SystemExit(0)
 setup = tools / "install.sh"
 s = setup.read_text()
 start = (
@@ -83,7 +93,18 @@ RUST_GLANCER_BIN_DIR="$tools_dir/bin" RUST_GLANCER_ACTIVATE="$tools_dir/activate
 )
 begin = s.index("<<'GLANCER_SKILL'\n") + len("<<'GLANCER_SKILL'\n")
 end = s.index("\nGLANCER_SKILL", begin)
-publish(
-    setup,
-    s[:begin] + (tools / "skills/rust-glancer/SKILL.md").read_text().rstrip() + s[end:],
+setup_text = (
+    s[:begin] + (tools / "skills/rust-glancer/SKILL.md").read_text().rstrip() + s[end:]
 )
+if args.output.resolve() == setup.resolve():
+    parser.error("--output must differ from the Cloud setup script")
+previous = args.output.read_text() if args.output.exists() else None
+publish(args.output, installer)
+try:
+    publish(setup, setup_text)
+except OSError:
+    if previous is None:
+        args.output.unlink(missing_ok=True)
+    else:
+        publish(args.output, previous)
+    raise

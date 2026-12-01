@@ -131,6 +131,9 @@ os.execv({cargo!r}, [{cargo!r}, *sys.argv[1:]])
             and not cold["running"]
             and cold["indexing"] is None
         )
+        send(90, "rename", file="src/lib.rs")
+        assert "new_name required" in str(read(90)["result"])
+        assert not status()["running"]
         send(3, "workspace_symbols", query="stall")
         wait(lambda: (status()["indexing"] or {}).get("quiescent") is False)
         assert len((tmp / "metadata_calls").read_text().splitlines()) == 2
@@ -151,7 +154,8 @@ os.execv({cargo!r}, [{cargo!r}, *sys.argv[1:]])
         send(9, "workspace_symbols", query="cold")
         assert not read(9)["result"].get("isError")
         last = status()["last_request"]
-        assert last["total_us"] >= last["retry_wait_us"] >= 900_000, last
+        assert 50_000 <= last["retry_wait_us"] < 900_000, last
+        assert last["total_us"] >= last["retry_wait_us"], last
         target = tmp / "external.rs"
         target.write_text("pub struct Before;")
         alias = project / "src/alias.rs"

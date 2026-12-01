@@ -174,6 +174,12 @@ def run(binary, engine, tmp, stack):
         assert expected in str(response.get("structuredContent", {})), response
 
     linked_document("src/linked/mod.rs", "answer")
+    sibling = outside / "unreferenced.rs"
+    sibling.write_text("pub struct Unreferenced;")
+    rejected = rpc(
+        dict(workspace=str(root), operation="document_symbols", file=str(sibling))
+    )
+    assert rejected.get("isError"), rejected
     for file, name in [
         (examples / "new.rs", "AddedExample"),
         (nested / "main.rs", "AddedTest"),

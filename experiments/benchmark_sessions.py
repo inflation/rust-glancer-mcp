@@ -23,7 +23,9 @@ def percentiles(values):
     }
 
 
-def launch(binary, engine, runtime, stack):
+def launch(
+    binary, engine, runtime, stack, *, stderr=subprocess.DEVNULL, log_filter=None
+):
     runtime.mkdir()
     # Keep the socket below Darwin's sockaddr_un limit even for long checkout
     # and output paths. The target directory remains specific to this run.
@@ -37,9 +39,9 @@ def launch(binary, engine, runtime, stack):
         CARGO_TARGET_DIR=str(runtime / "target"),
         CARGO_NET_OFFLINE="true",
     )
-    host = subprocess.Popen(
-        [binary, "--shared-server"], env=env, stderr=subprocess.DEVNULL
-    )
+    if log_filter is not None:
+        env["RUST_GLANCER_LOG"] = log_filter
+    host = subprocess.Popen([binary, "--shared-server"], env=env, stderr=stderr)
 
     def stop():
         host.terminate()

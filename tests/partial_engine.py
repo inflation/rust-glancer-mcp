@@ -26,6 +26,7 @@ def status(ready):
 attempts = {}
 closed = []
 opened = []
+active = {}
 source = sys.stdin.buffer
 while line := source.readline():
     headers = {}
@@ -57,15 +58,35 @@ while line := source.readline():
     if msg.get("method") == "initialized" and Path(".pause_lsp_input").exists():
         time.sleep(60)
     if msg.get("method") == "textDocument/didOpen":
-        opened.append(msg["params"]["textDocument"]["uri"])
+        doc = msg["params"]["textDocument"]
+        opened.append(doc["uri"])
+        active[doc["uri"]] = doc["text"]
+    if msg.get("method") == "textDocument/didChange":
+        uri = msg["params"]["textDocument"]["uri"]
+        old = active[uri].replace("\r\n", "\n").replace("\r", "\n").split("\n")
+        (edit,) = msg["params"]["contentChanges"]
+        assert edit["range"] == {
+            "start": {"line": 0, "character": 0},
+            "end": {
+                "line": len(old) - 1,
+                "character": len(old[-1].encode("utf-16-le")) // 2,
+            },
+        }
+        active[uri] = edit["text"]
     if msg.get("method") == "textDocument/didClose":
         closed.append(msg["params"]["textDocument"]["uri"])
+        active.pop(closed[-1])
     if "id" not in msg:
         continue
     if msg["method"] == "initialize":
         assert msg["params"]["capabilities"]["experimental"]["serverStatusNotification"]
         result = {
             "capabilities": {
+                "textDocumentSync": {
+                    "openClose": True,
+                    "change": 2,
+                    "save": {"includeText": True},
+                },
                 "testPid": os.getpid(),
                 "testTarget": os.getenv("CARGO_TARGET_DIR"),
                 "testRoot": msg["params"]["rootUri"],
@@ -120,6 +141,8 @@ while line := source.readline():
             continue
         elif query == "still-indexing":
             status(False)
+        elif query == "active":
+            result = [{"name": uri} for uri in active]
         elif query == "opened":
             result = [{"name": uri} for uri in opened]
         elif query == "closed":

@@ -93,6 +93,33 @@ def check(binary, engine, tmp, stack):
         closed.get("structuredContent")
     ), closed
 
+    # Keep the engine warm while Cargo gains a target without a manifest edit.
+    bin_dir = src / "bin"
+    bin_dir.mkdir()
+    (external / "new.inc").write_text("pub struct New;")
+    (bin_dir / "added.rs").write_text(
+        '#[path="../../../shared/new.inc"] mod added; fn main() {}'
+    )
+    admits(external / "new.inc")
+    (root / ".cargo").mkdir()
+    (root / ".cargo/config.toml").write_text(
+        '[build]\nrustflags=["--cfg", "review_flag"]'
+    )
+    for name in ("config", "test", "disabled"):
+        (external / f"{name}.inc").write_text("pub struct Marker;")
+    lib.write_text(
+        '#[cfg(review_flag)] #[path="../../shared/config.inc"] mod config;\n'
+        '#[cfg(test)] #[path="../../shared/test.inc"] mod tests;'
+    )
+    admits(external / "config.inc")
+    admits(external / "test.inc")
+    lib.write_text('#![cfg(any())]\n#[path="../../shared/disabled.inc"] mod disabled;')
+    admits(external / "disabled.inc", False)
+    for i in range(70):
+        (src / f"changed_{i}.rs").write_text(f"pub struct Changed{i};")
+    active = query(mock, "workspace_symbols", query="active")
+    assert 0 < len(active["structuredContent"]["result"]) <= 64, active
+
 
 if __name__ == "__main__":
     with tempfile.TemporaryDirectory() as directory, ExitStack() as stack:

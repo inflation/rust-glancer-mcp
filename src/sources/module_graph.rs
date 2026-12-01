@@ -8,6 +8,83 @@ use std::{
 };
 use syn::{Expr, Lit, Meta, Token, punctuated::Punctuated};
 
+fn configured_flags(
+    root: &Path,
+    ctx: &Request<'_>,
+    rustc: &std::ffi::OsStr,
+    target: &str,
+    cfg: &BTreeSet<String>,
+) -> Result<Vec<String>> {
+    let configs = cargo_targets::configs(root, ctx)?;
+    let mut triple = target.to_owned();
+    if target == "host-tuple"
+        && (configs.iter().any(|c| c.contains_key("target"))
+            || ctx
+                .analysis
+                .keys()
+                .any(|k| k.starts_with("CARGO_TARGET_") && k.ends_with("_RUSTFLAGS")))
+    {
+        let mut version = Command::new(rustc);
+        ctx.configure(&mut version);
+        let output = ctx.output(version.current_dir(root).arg("-vV"))?;
+        triple = String::from_utf8(output.stdout)?
+            .lines()
+            .find_map(|l| l.strip_prefix("host: "))
+            .unwrap_or("")
+            .to_owned();
+    }
+    // Cargo merges array values and lets higher-priority string values override.
+    fn merge(flags: &mut Vec<String>, value: &toml::Value) {
+        if let Some(text) = value.as_str() {
+            *flags = text.split_whitespace().map(str::to_owned).collect();
+        } else if let Some(list) = value.as_array() {
+            flags.extend(list.iter().filter_map(|v| v.as_str().map(str::to_owned)));
+        }
+    }
+    let mut by_target = std::collections::BTreeMap::<String, Vec<String>>::new();
+    let mut build = Vec::new();
+    for config in configs.iter().rev() {
+        if let Some(v) = config.get("build").and_then(|v| v.get("rustflags")) {
+            merge(&mut build, v);
+        }
+        for (key, value) in config
+            .get("target")
+            .and_then(|v| v.as_table())
+            .into_iter()
+            .flatten()
+        {
+            if let Some(v) = value.get("rustflags") {
+                merge(by_target.entry(key.clone()).or_default(), v);
+            }
+        }
+    }
+    let mut flags = by_target.remove(&triple).unwrap_or_default();
+    let key = format!(
+        "CARGO_TARGET_{}_RUSTFLAGS",
+        triple.to_ascii_uppercase().replace('-', "_")
+    );
+    if let Some(v) = ctx.analysis.get(&key) {
+        flags.extend(v.to_string_lossy().split_whitespace().map(str::to_owned));
+    }
+    for (key, values) in by_target {
+        if key
+            .strip_prefix("cfg(")
+            .and_then(|s| s.strip_suffix(')'))
+            .and_then(|s| syn::parse_str(s).ok())
+            .is_some_and(|predicate| matches_cfg(&predicate, cfg, &BTreeSet::new()))
+        {
+            flags.extend(values);
+        }
+    }
+    if flags.is_empty() {
+        flags = build;
+        if let Some(v) = ctx.analysis.get("CARGO_BUILD_RUSTFLAGS") {
+            flags.extend(v.to_string_lossy().split_whitespace().map(str::to_owned));
+        }
+    }
+    Ok(flags)
+}
+
 #[derive(Default)]
 pub(super) struct Configuration {
     platforms: Vec<BTreeSet<String>>,
@@ -37,18 +114,30 @@ impl Configuration {
             } else if let Some(flags) = ctx.analysis.get("RUSTFLAGS") {
                 cmd.args(flags.to_string_lossy().split_whitespace());
             }
-            let out = ctx.output(&mut cmd)?;
-            anyhow::ensure!(
-                out.status.success(),
-                "rustc --print cfg: {}",
-                String::from_utf8_lossy(&out.stderr)
-            );
-            platforms.push(
-                String::from_utf8(out.stdout)?
+            let read_cfg = |cmd: &mut Command| -> Result<BTreeSet<String>> {
+                let out = ctx.output(cmd)?;
+                anyhow::ensure!(
+                    out.status.success(),
+                    "rustc --print cfg: {}",
+                    String::from_utf8_lossy(&out.stderr)
+                );
+                Ok(String::from_utf8(out.stdout)?
                     .lines()
                     .map(str::to_owned)
-                    .collect(),
-            );
+                    .collect())
+            };
+            let mut cfg = read_cfg(&mut cmd)?;
+            if !ctx.analysis.contains_key("RUSTFLAGS")
+                && !ctx.analysis.contains_key("CARGO_ENCODED_RUSTFLAGS")
+            {
+                let flags = configured_flags(root, ctx, cmd.get_program(), &target, &cfg)?;
+                if !flags.is_empty() {
+                    cfg = read_cfg(cmd.args(flags))?;
+                }
+            }
+            platforms.push(cfg.clone());
+            cfg.insert("test".into());
+            platforms.push(cfg);
         }
         Ok(Self { platforms })
     }
@@ -80,7 +169,9 @@ impl Configuration {
                 file,
             };
             if let Ok(file) = &syntax {
-                visitor.visit_file(file);
+                if visitor.attributes(&file.attrs).is_some() {
+                    visitor.visit_file(file);
+                }
             } else if let Some(expr) = &expr {
                 visitor.visit_expr(expr);
             }

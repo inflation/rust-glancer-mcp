@@ -15,29 +15,31 @@ const POLL: Duration = Duration::from_millis(25);
 // boundary. Registry credentials and unrelated process variables stay local.
 pub type AnalysisEnv = std::collections::BTreeMap<String, std::ffi::OsString>;
 fn analysis_key(key: &str) -> bool {
-    matches!(
-        key,
-        "CARGO_HOME"
-            | "CARGO_TARGET_DIR"
-            | "CARGO_NET_OFFLINE"
-            | "CARGO_INCREMENTAL"
-            | "CARGO_ENCODED_RUSTFLAGS"
-            | "RUSTUP_HOME"
-            | "RUSTUP_TOOLCHAIN"
-            | "RUSTC"
-            | "RUSTC_WRAPPER"
-            | "RUSTC_WORKSPACE_WRAPPER"
-            | "RUSTFLAGS"
-            | "RUSTDOCFLAGS"
-            | "PATH"
-    ) || [
-        "CARGO_BUILD_",
-        "CARGO_TARGET_",
-        "CARGO_PROFILE_",
-        "CARGO_CFG_",
-    ]
-    .iter()
-    .any(|prefix| key.starts_with(prefix))
+    (cfg!(windows) && key == "RUST_GLANCER_PATH")
+        || matches!(
+            key,
+            "CARGO_HOME"
+                | "CARGO_TARGET_DIR"
+                | "CARGO_NET_OFFLINE"
+                | "CARGO_INCREMENTAL"
+                | "CARGO_ENCODED_RUSTFLAGS"
+                | "RUSTUP_HOME"
+                | "RUSTUP_TOOLCHAIN"
+                | "RUSTC"
+                | "RUSTC_WRAPPER"
+                | "RUSTC_WORKSPACE_WRAPPER"
+                | "RUSTFLAGS"
+                | "RUSTDOCFLAGS"
+                | "PATH"
+        )
+        || [
+            "CARGO_BUILD_",
+            "CARGO_TARGET_",
+            "CARGO_PROFILE_",
+            "CARGO_CFG_",
+        ]
+        .iter()
+        .any(|prefix| key.starts_with(prefix))
 }
 
 fn local_analysis() -> &'static AnalysisEnv {
@@ -52,6 +54,31 @@ fn local_analysis() -> &'static AnalysisEnv {
                 analysis_key(&k).then_some((k, v))
             })
             .collect();
+        #[cfg(windows)]
+        {
+            let selected = vars
+                .get("RUST_GLANCER_PATH")
+                .map(std::path::PathBuf::from)
+                .or_else(|| {
+                    std::env::current_exe()
+                        .ok()
+                        .map(|p| p.with_file_name("rust-glancer.exe"))
+                        .filter(|p| p.is_file())
+                })
+                .unwrap_or_else(|| "rust-glancer.exe".into());
+            let path = if selected.components().count() > 1 {
+                std::path::absolute(&selected).unwrap_or(selected)
+            } else {
+                vars.get("PATH")
+                    .and_then(|paths| {
+                        std::env::split_paths(paths)
+                            .map(|dir| dir.join(&selected))
+                            .find(|p| p.is_file())
+                    })
+                    .unwrap_or(selected)
+            };
+            vars.insert("RUST_GLANCER_PATH".into(), path.into_os_string());
+        }
         if !vars.contains_key("CARGO_HOME")
             && let Some(home) = std::env::home_dir()
         {
