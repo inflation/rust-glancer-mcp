@@ -3,7 +3,7 @@
 set -euo pipefail
 engine=$1
 bridge=$2
-dest=${RUST_GLANCER_INSTALL_DIR:-"$HOME/.local/share/rust-glancer-bridge"}
+dest=${RUST_GLANCER_INSTALL_DIR:-"$HOME/.local/share/rust-glancer-mcp"}
 bindir=${RUST_GLANCER_BIN_DIR:-"$HOME/.local/bin"}
 mkdir -p "$dest" "$bindir"
 dest=$(cd -- "$dest" && pwd -P)
@@ -14,7 +14,7 @@ mkdir -p "$dest/versions"
 release=$(mktemp -d "$dest/versions/release.XXXXXXXX")
 trap 'rm -rf -- "$release"' EXIT
 install -m 755 "$engine" "$release/rust-glancer"
-install -m 755 "$bridge" "$release/rust-glancer-bridge"
+install -m 755 "$bridge" "$release/rust-glancer-mcp"
 # Stage links on the same filesystem. Rename the directory symlink itself on Darwin and Linux.
 links=$(mktemp -d "$dest/.links.XXXXXXXX")
 trap 'rm -rf -- "$links"' EXIT
@@ -28,7 +28,7 @@ publish_link() {
     fi
 }
 publish_link "versions/${release##*/}" current
-publish_link current/rust-glancer-bridge rust-glancer-bridge
+publish_link current/rust-glancer-mcp rust-glancer-mcp
 publish_link current/rust-glancer rust-glancer
 for mode in mcp query; do
     stage=$(mktemp "$bindir/.rust-glancer-$mode.XXXXXXXX")
@@ -37,7 +37,8 @@ for mode in mcp query; do
         echo 'set -euo pipefail'
         if [[ -n ${RUST_GLANCER_ACTIVATE:-} ]]; then printf 'source %q\n' "$RUST_GLANCER_ACTIVATE"; fi
         printf 'default_dir=%q\n' "$dest"
-        printf 'exec "${RUST_GLANCER_INSTALL_DIR:-$default_dir}/rust-glancer-bridge" %s "$@"\n' "$mode"
+        if [[ $mode == query ]]; then echo 'set -- query "$@"'; fi
+        echo 'exec "${RUST_GLANCER_INSTALL_DIR:-$default_dir}/current/rust-glancer-mcp" "$@"'
     } > "$stage"
     chmod 755 "$stage"
     mv -f "$stage" "$bindir/rust-glancer-$mode"

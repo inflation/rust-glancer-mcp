@@ -30,7 +30,7 @@ pub fn remember_executable() -> Result<()> {
         .filter(|versions| versions.ends_with("versions"))
         .and_then(|versions| versions.parent())
         .filter(|dir| dir.join("current").is_symlink())
-        .map(|dir| dir.join("rust-glancer-bridge"));
+        .map(|dir| dir.join("current/rust-glancer-mcp"));
     let _ = EXECUTABLE.set(stable.unwrap_or(exe));
     Ok(())
 }

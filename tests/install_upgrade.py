@@ -29,15 +29,33 @@ def test(tmp, bridge, engine):
     assert (dest / "current").resolve() == first
     publish(engine, bridge)
     second = (dest / "current").resolve()
-    assert first != second and (first / "rust-glancer-bridge").exists()
+    assert first != second and (first / "rust-glancer-mcp").exists()
     assert (
-        (dest / "rust-glancer-bridge").resolve().parent
+        (dest / "rust-glancer-mcp").resolve().parent
         == (dest / "rust-glancer").resolve().parent
         == second
     )
     subprocess.run(
-        [dest / "rust-glancer-bridge", "--help"], check=True, stdout=subprocess.DEVNULL
+        [dest / "rust-glancer-mcp", "--help"], check=True, stdout=subprocess.DEVNULL
     )
+
+    for bindir in (commands, dest):
+        env["RUST_GLANCER_BIN_DIR"] = str(bindir)
+        publish(engine, bridge)
+        for name, args in (
+            ("rust-glancer-mcp", ["--help"]),
+            ("rust-glancer-query", ["--help"]),
+            ("rust-glancer-mcp", ["query", "--help"]),
+        ):
+            output = subprocess.check_output(
+                [bindir / name, *args], env=env, text=True, timeout=5
+            )
+            assert output.startswith("rust-glancer-mcp [mcp | query"), (
+                name,
+                args,
+                output,
+            )
+        assert not (bindir / "rust-glancer-bridge").exists()
 
 
 if __name__ == "__main__":

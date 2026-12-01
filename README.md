@@ -1,4 +1,4 @@
-# rust-glancer bridge
+# rust-glancer-mcp
 
 A shared Rust host connects MCP clients and shell queries to the same rust-glancer 0.5.2 language server for each Cargo workspace. The MCP server uses the official Rust SDK over stdio. The CLI prints JSON and exits, leaving the indexed workspace available to the next client. Idle engines are reaped after 30 minutes.
 
@@ -12,7 +12,7 @@ bash scripts/install.sh "$PWD"
 
 The installer verifies the SHA-256 of the upstream 0.5.2 source archive and builds the engine and bridge with their lockfiles. The bundled engine honors the LSP Rust language ID for unconventional filenames and routes documents to the consuming workspace selected by the bridge. The engine uses upstream’s distribution profile, including link-time optimization. Building it adds installation time. If you override the bundled engine with stock v0.5.2 through `RUST_GLANCER_PATH`, extensionless targets and nested dependency routing require the bundled patches. The default command directory is `~/.local/bin`. Set `RUST_GLANCER_BIN_DIR` and `RUST_GLANCER_INSTALL_DIR` to choose different command and installation directories. The standalone Unix installer includes these same crate sources.
 
-On x64 Windows, run `./scripts/install.ps1` from PowerShell with a Rust MSVC toolchain. The default command directory is `%LOCALAPPDATA%\rust-glancer-bridge`. The installer registers an on-demand scheduled task for the current user. The Windows installer stages each release in a versioned directory and switches launchers through a shared pointer. Previous releases remain on disk for clients still using them. The Windows host uses a user-restricted named pipe and a job object for each language server. Linux and macOS use private Unix sockets with on-demand startup. Unix clients selecting different engines with `RUST_GLANCER_PATH` use separate hosts. Relative executable paths are resolved from the host’s launch directory. An atomic replacement of the installed bridge selects a new host on the next request, including from an already running MCP client. Hosts from this version check for replacement at least every 30 seconds and drain accepted requests before exiting.
+On x64 Windows, run `./scripts/install.ps1` from PowerShell with a Rust MSVC toolchain. The default command directory is `%LOCALAPPDATA%\rust-glancer-mcp`. The installer registers an on-demand scheduled task for the current user. The Windows installer stages each release in a versioned directory and switches launchers through a shared pointer. Previous releases remain on disk for clients still using them. The Windows host uses a user-restricted named pipe and a job object for each language server. Linux and macOS use private Unix sockets with on-demand startup. Unix clients selecting different engines with `RUST_GLANCER_PATH` use separate hosts. Relative executable paths are resolved from the host’s launch directory. An atomic replacement of the installed bridge selects a new host on the next request, including from an already running MCP client. Hosts from this version check for replacement at least every 30 seconds and drain accepted requests before exiting.
 
 ## Query
 
@@ -23,7 +23,7 @@ rust-glancer-query "$PWD" capabilities
 rust-glancer-query "$PWD" definition --file src/lib.rs --line 12 --column 8
 ```
 
-Configure an MCP client to launch `rust-glancer-mcp` with no arguments. Call its `inspect_rust` tool with the same workspace and operation. A member crate or the workspace root can be the starting directory. Relative file paths are interpreted from that starting directory. For a dependency, pass its absolute source path and the consuming workspace.
+The primary executable is `rust-glancer-mcp`. Run it with no arguments for MCP over stdio, or use `rust-glancer-mcp query` for a one-shot CLI query. The installer also provides `rust-glancer-query` for shell use. Call its `inspect_rust` tool with the same workspace and operation. A member crate or the workspace root can be the starting directory. Relative file paths are interpreted from that starting directory. For a dependency, pass its absolute source path and the consuming workspace.
 
 A persistent MCP client uses `cargo locate-project --workspace` on its first request from a directory. It can reuse Cargo’s answer for a workspace root or an explicitly listed member, including a member matched by a glob. On reuse it checks ancestor manifests, Cargo configuration, toolchain files and inferred target paths, including both `src/bin/name.rs` and `src/bin/name/main.rs`. It also checks target paths in potential workspace manifests above the caller. Standalone packages, implicit path-dependency members, package workspace redirects, and workspaces with `default-members` take the Cargo path on each request. Packages with only inferred targets under directories such as `src/bin/` also use Cargo on every request. Each one-shot CLI process resolves its workspace through Cargo once.
 
@@ -44,15 +44,15 @@ The host uses the same Cargo inventory for local dependency queries and saved-fi
 Run `cargo test --locked`, `cargo fmt --check`, and `cargo clippy --locked --all-targets -- -D warnings`. With the bridge installed, Python 3 can run the end-to-end fixtures:
 
 ```sh
-python3 tests/smoke.py /path/to/rust-glancer-bridge /path/to/commands
+python3 tests/smoke.py /path/to/rust-glancer-mcp /path/to/commands
 python3 tests/discovery.py /path/to/rust-glancer-query
-python3 tests/workspace_lookup.py /path/to/rust-glancer-bridge
-python3 tests/cargo_sessions.py /path/to/rust-glancer-bridge
-python3 tests/session.py /path/to/rust-glancer-bridge
-python3 tests/host_upgrade.py /path/to/rust-glancer-bridge
-python3 tests/install_upgrade.py /path/to/rust-glancer-bridge /path/to/rust-glancer
-python3 tests/module_inventory.py /path/to/rust-glancer-bridge /path/to/rust-glancer
-python3 tests/source_links.py /path/to/rust-glancer-bridge /path/to/rust-glancer
+python3 tests/workspace_lookup.py /path/to/rust-glancer-mcp
+python3 tests/cargo_sessions.py /path/to/rust-glancer-mcp
+python3 tests/session.py /path/to/rust-glancer-mcp
+python3 tests/host_upgrade.py /path/to/rust-glancer-mcp
+python3 tests/install_upgrade.py /path/to/rust-glancer-mcp /path/to/rust-glancer
+python3 tests/module_inventory.py /path/to/rust-glancer-mcp /path/to/rust-glancer
+python3 tests/source_links.py /path/to/rust-glancer-mcp /path/to/rust-glancer
 ```
 
 The first test uses the real engine. It starts a temporary workspace, exercises the live operations, checks that concurrent MCP and CLI clients share an engine, and tests recovery after terminating the test language server. On Windows, run it in a test account with the host stopped so the test can own the account's pipe. The second test runs on Unix and uses a partial-provider fixture to check startup after a stale socket, discovery and shutdown. Python is only used by test and packaging tools.
@@ -67,7 +67,7 @@ The workspace lookup test uses real Cargo and counts client lookups while changi
 
 ### Linux filesystem watcher experiment
 
-Build with `cargo build --release --locked --features workspace-watch` and run `target/release/rust-glancer-bridge mcp` to try inotify for workspace lookup. Each eligible cache entry watches existing input files and their parent directories, including the nearest existing parent of any missing input. It watches directory entries for automatic Cargo targets and the presence of nested `main.rs` files. The client drains the kernel queue before reusing the root. A relevant event, a lost watch, a queue overflow, or reaching 30 seconds since registration triggers a fresh Cargo lookup on the next request. If registration fails, the entry uses snapshot validation.
+Build with `cargo build --release --locked --features workspace-watch` and run `target/release/rust-glancer-mcp mcp` to try inotify for workspace lookup. Each eligible cache entry watches existing input files and their parent directories, including the nearest existing parent of any missing input. It watches directory entries for automatic Cargo targets and the presence of nested `main.rs` files. The client drains the kernel queue before reusing the root. A relevant event, a lost watch, a queue overflow, or reaching 30 seconds since registration triggers a fresh Cargo lookup on the next request. If registration fails, the entry uses snapshot validation.
 
 With inferred-target tracking on the rust-analyzer workspace, median lookup validation took 21.8 µs at the root and 37.9 µs at the member with snapshots, and 0.25 µs and 0.27 µs with inotify. The earlier end-to-end experiment measured median savings on warm capability queries of 0.037 ms at the root and 0.051 ms at the member. The default MCP client uses snapshots for Cargo workspace lookup on every platform. Linux inotify can miss memory-mapped writes and changes originating on a remote filesystem. [Paired measurements and raw samples](experiments/workspace-watch-results.json)
 
@@ -97,3 +97,23 @@ The benchmark records each checkout revision, source location, raw latency sampl
 The original after-save benchmark used a disposable checkout of rust-analyzer and changed a function’s return type before each caller hover. Every first hover saw the new type across 20 paired in-place saves and 20 paired atomic replacements. Median host refresh time on in-place saves was 4.39 ms with snapshots and 5.12 ms with the watcher. On atomic replacement it was 15.77 ms and 23.80 ms respectively. [After-save samples](experiments/source-edit-results.json) · [Benchmark script](experiments/benchmark_source_edits.py)
 
 A paired run on the same rust-analyzer revision compared both watcher implementations across 20 saves per method. Median host refresh fell from 4.642 to 0.155 ms after in-place writes and from 20.636 to 0.176 ms after atomic replacements. Every first caller hover returned the saved type. [Watcher comparison and end-to-end samples](experiments/incremental-watch-results.json)
+
+### Release workspace benchmark
+
+The release suite uses three pinned upstream checkouts. Rust is the compiler workspace at the repository root. Cargo is measured separately at the revision used by that Rust release.
+
+| Checkout under `--checkouts` | Upstream revision | Member → dependency |
+|---|---|---|
+| `rust-analyzer` | [aaddfb7](https://github.com/rust-lang/rust-analyzer/tree/aaddfb73fd95f2c0bf001b474dca91ae28bcce3a) | ide → ide-db |
+| `cargo` | [c24e106](https://github.com/rust-lang/cargo/tree/c24e1064277fe51ab72011e2612e556ac56addf7) | cargo-test-support → cargo-util |
+| `rust` | [Rust 1.89.0](https://github.com/rust-lang/rust/tree/29483883eed69d5fb4db01964cdf2af4d86e9cb2) | rustc_span → rustc_data_structures |
+
+Check out the listed revisions and run `cargo fetch --locked` in each checkout to prepare the offline dependency cache. In Rust, first run `git submodule update --init --depth 1 -- library/backtrace library/stdarch src/tools/cargo`. Use Python 3.11 or newer on Linux or macOS. The runner extracts the pinned Git revisions into a temporary directory for edits. The Rust workload includes the compiler workspace and those three submodules.
+
+```sh
+python3 experiments/benchmark_release.py --checkouts /path/to/checkouts \
+  --bridge /path/to/bridge-executable --engine /path/to/rust-glancer \
+  --output release-workspaces.json
+```
+
+Each trial starts a fresh host, checks the first cross-crate definition, then measures warm definition and hover queries from the workspace root and the member. It also verifies the definition after an edit in an independent nested crate. It changes a dependency function’s return type and checks that hover in the consuming crate sees the saved type. Cold latency includes indexing and the first request through MCP. The OS file cache can be warm. The report records per-project samples, median and p95, the compiler version, and hashes of both executables. Use `--projects rust` to run only the compiler case.

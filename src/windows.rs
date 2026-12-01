@@ -25,7 +25,7 @@ use windows_sys::Win32::{
 // pointer is replaced on upgrade, so an open MCP process cannot lock it.
 pub fn launch_installed() -> Result<Option<i32>> {
     let exe = std::env::current_exe()?;
-    let pointer_file = exe.with_file_name("rust-glancer-launcher.location");
+    let pointer_file = exe.with_file_name("rust-glancer-mcp-launcher.location");
     let location = match std::fs::read_to_string(&pointer_file) {
         Ok(path) => path,
         Err(e) if e.kind() == ErrorKind::NotFound => return Ok(None),
@@ -33,14 +33,8 @@ pub fn launch_installed() -> Result<Option<i32>> {
     };
     let target = std::fs::read_to_string(location.trim())?;
     let mut cmd = Command::new(target.trim());
-    match exe.file_stem().and_then(|s| s.to_str()) {
-        Some("rust-glancer-query") => {
-            cmd.arg("query");
-        }
-        Some("rust-glancer-mcp") => {
-            cmd.arg("mcp");
-        }
-        _ => {}
+    if exe.file_stem().and_then(|s| s.to_str()) == Some("rust-glancer-query") {
+        cmd.arg("query");
     }
     cmd.args(std::env::args_os().skip(1));
     let (mut child, _job) = spawn_engine(&mut cmd)?;

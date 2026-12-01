@@ -586,7 +586,7 @@ dependencies = [
 ]
 
 [[package]]
-name = "rust-glancer-bridge"
+name = "rust-glancer-mcp"
 version = "0.1.0"
 dependencies = [
  "anyhow",

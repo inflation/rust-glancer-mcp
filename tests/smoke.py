@@ -106,7 +106,7 @@ pub fn typed(x: Target) -> Target { x }
 
     # Start a foreground host so this test can clean up only the instance it owns.
     host_binary = binary
-    location = binary.with_name("rust-glancer-launcher.location")
+    location = binary.with_name("rust-glancer-mcp-launcher.location")
     if os.name == "nt" and location.is_file():
         pointer = Path(location.read_text(encoding="utf-8").strip())
         host_binary = Path(pointer.read_text(encoding="utf-8").strip())

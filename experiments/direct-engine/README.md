@@ -71,7 +71,7 @@ cargo build --manifest-path "$upstream/Cargo.toml" --release \
     -p rg_lsp_engine --example direct_probe --features mimalloc-stats
 python3 "$experiment/compare.py" --upstream "$upstream" \
     --direct "$upstream/target/release/examples/direct_probe" \
-    --baseline /absolute/path/to/installed/rust-glancer-bridge \
+    --baseline /absolute/path/to/installed/rust-glancer-mcp \
     --mcp /absolute/path/to/rust-glancer-mcp --output /tmp/direct-engine-results.json
 ```
 

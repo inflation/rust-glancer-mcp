@@ -20,7 +20,7 @@ use std::env;
 mod mcp;
 fn help() {
     println!(
-        "rust-glancer-bridge [mcp | query WORKSPACE OPERATION [--argument VALUE ...]]\nPositions are one-based UTF-16. Use operations for live support.\n"
+        "rust-glancer-mcp [mcp | query WORKSPACE OPERATION [--argument VALUE ...]]\nPositions are one-based UTF-16. Use operations for live support.\n"
     );
     for o in catalog::OPERATIONS {
         println!("{:<23} {}", o.name, o.args.join(" "))
@@ -50,7 +50,6 @@ fn run() -> Result<()> {
         .and_then(|s| s.to_str())
     {
         Some("rust-glancer-query") => "query".into(),
-        Some("rust-glancer-mcp") => "mcp".into(),
         _ => args.next().unwrap_or_else(|| "mcp".into()),
     };
     match mode.as_str() {

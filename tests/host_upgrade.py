@@ -13,7 +13,7 @@ from workspace_lookup import client
 
 
 def run(tmp, binary):
-    installed = tmp / "rust-glancer-bridge"
+    installed = tmp / "rust-glancer-mcp"
     shutil.copy2(binary, installed)
     env = dict(os.environ, XDG_RUNTIME_DIR=str(tmp))
     old = subprocess.Popen([installed, "--shared-server"], env=env)

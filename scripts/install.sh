@@ -22,6 +22,6 @@ tar -xzf "$scratch/engine.tar.gz" -C "$scratch/engine" --strip-components=1
 engine="$scratch/target/$target/dist/rust-glancer"
 test "$("$engine" --version)" = 'rust-glancer 0.5.2'
 cargo build --manifest-path "$src/Cargo.toml" --release --locked --target "$target" --target-dir "$scratch/target"
-bridge="$scratch/target/$target/release/rust-glancer-bridge"
+bridge="$scratch/target/$target/release/rust-glancer-mcp"
 "$bridge" --help >/dev/null
 bash "$src/scripts/publish.sh" "$engine" "$bridge"

@@ -1,5 +1,5 @@
 $ErrorActionPreference = 'Stop'
-$dest = if ($env:RUST_GLANCER_INSTALL_DIR) { $env:RUST_GLANCER_INSTALL_DIR } else { Join-Path $env:LOCALAPPDATA 'rust-glancer-bridge' }
+$dest = if ($env:RUST_GLANCER_INSTALL_DIR) { $env:RUST_GLANCER_INSTALL_DIR } else { Join-Path $env:LOCALAPPDATA 'rust-glancer-mcp' }
 $bin = if ($env:RUST_GLANCER_BIN_DIR) { $env:RUST_GLANCER_BIN_DIR } else { $dest }
 $tmp = Join-Path ([IO.Path]::GetTempPath()) ([guid]::NewGuid())
 New-Item -Type Directory -Force $dest, $bin, $tmp | Out-Null
@@ -26,7 +26,7 @@ try {
     if ($LASTEXITCODE -ne 0) { throw 'rust-src installation failed' }
     cargo build --target $target --locked --release --manifest-path "$PSScriptRoot/../Cargo.toml" --target-dir "$tmp/target"
     if ($LASTEXITCODE -ne 0) { throw 'Bridge build failed' }
-    $bridge = "$tmp/target/$target/release/rust-glancer-bridge.exe"
+    $bridge = "$tmp/target/$target/release/rust-glancer-mcp.exe"
     & $bridge --help | Out-Null
     if ($LASTEXITCODE -ne 0) { throw 'Invalid bridge executable' }
     $user = [Security.Principal.WindowsIdentity]::GetCurrent()
@@ -54,14 +54,14 @@ try {
     $stopped = $false
     try {
         New-Item -Type Directory -Force $release | Out-Null
-        $active = Join-Path $release 'rust-glancer-bridge.exe'
+        $active = Join-Path $release 'rust-glancer-mcp.exe'
         Copy-Item -LiteralPath $bridge -Destination $active
         Copy-Item -LiteralPath $builtEngine -Destination $release
         [IO.File]::WriteAllText("$tmp/location", $pointer, $encoding)
         [IO.File]::WriteAllText("$tmp/active", $active, $encoding)
 
         $prior = Get-ScheduledTask -TaskName $task -ErrorAction SilentlyContinue
-        $action = New-ScheduledTaskAction -Execute (Join-Path $dest 'rust-glancer-bridge.exe') -Argument '--shared-server'
+        $action = New-ScheduledTaskAction -Execute (Join-Path $dest 'rust-glancer-mcp.exe') -Argument '--shared-server'
         $settings = New-ScheduledTaskSettingsSet -ExecutionTimeLimit ([TimeSpan]::Zero) -AllowStartIfOnBatteries -DontStopIfGoingOnBatteries
         $principal = New-ScheduledTaskPrincipal -UserId $user.User.Value -LogonType Interactive -RunLevel Limited
         if ($prior) {
@@ -70,12 +70,12 @@ try {
         }
         # Migrate legacy executables once. Later upgrades leave running launchers in place.
         foreach ($dir in (@($bin, $dest) | Select-Object -Unique)) {
-            $location = Join-Path $dir 'rust-glancer-launcher.location'
+            $location = Join-Path $dir 'rust-glancer-mcp-launcher.location'
             $configured = [IO.File]::Exists($location)
             $entries = @()
             if ($dir -eq $bin) { $entries += 'rust-glancer-query.exe','rust-glancer-mcp.exe' }
-            if ($dir -eq $dest) { $entries += 'rust-glancer-bridge.exe' }
-            foreach ($entry in $entries) {
+            if ($dir -eq $dest) { $entries += 'rust-glancer-mcp.exe' }
+            foreach ($entry in ($entries | Select-Object -Unique)) {
                 $path = Join-Path $dir $entry
                 if (!$configured -or ![IO.File]::Exists($path)) { Publish-File $bridge $path }
             }
