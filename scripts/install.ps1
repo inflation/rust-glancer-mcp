@@ -101,5 +101,10 @@ try {
         throw
     } finally { $lock.Dispose() }
     foreach ($change in $changes) { if ($change.Backup) { [IO.File]::Delete($change.Backup) } }
+    $legacyLocation = Join-Path $dest 'rust-glancer-launcher.location'
+    $legacy = Join-Path $dest 'rust-glancer-bridge.exe'
+    if ([IO.File]::Exists($legacyLocation) -and [IO.File]::ReadAllText($legacyLocation) -eq $pointer -and [IO.File]::Exists($legacy)) {
+        Remove-Item -LiteralPath $legacy -ErrorAction Continue
+    }
     Write-Output "Installed rust-glancer-mcp and rust-glancer-query in $bin"
 } finally { Remove-Item -Recurse -Force $tmp }

@@ -27,7 +27,10 @@ def test(tmp, bridge, engine):
     assert (dest / "rust-glancer").resolve().parent == first
     assert publish(engine, tmp / "missing", check=False).returncode
     assert (dest / "current").resolve() == first
+    legacy = dest / "rust-glancer-bridge"
+    legacy.symlink_to("current/rust-glancer-bridge")
     publish(engine, bridge)
+    assert not legacy.is_symlink()
     second = (dest / "current").resolve()
     assert first != second and (first / "rust-glancer-mcp").exists()
     assert (

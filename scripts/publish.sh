@@ -43,4 +43,9 @@ for mode in mcp query; do
     chmod 755 "$stage"
     mv -f "$stage" "$bindir/rust-glancer-$mode"
 done
+# Remove the managed entry point left by an in-place upgrade.
+legacy="$dest/rust-glancer-bridge"
+if [[ -L $legacy && $(readlink "$legacy") == current/rust-glancer-bridge ]]; then
+    rm -- "$legacy"
+fi
 printf 'Installed %s and %s\n' "$bindir/rust-glancer-mcp" "$bindir/rust-glancer-query"
