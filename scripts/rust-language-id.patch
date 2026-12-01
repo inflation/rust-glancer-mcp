@@ -1,0 +1,111 @@
+--- a/crates/lsp/server/src/ingress/state/mod.rs
++++ b/crates/lsp/server/src/ingress/state/mod.rs
+@@ -206,7 +206,7 @@
+         let mut documents = Vec::new();
+         let mut text_by_source_path = HashMap::<&NormalizedPathBuf, &str>::new();
+         for captured in self.open_documents.iter() {
+-            if !CapturedDocument::is_rust_path(&captured.path) {
++            if !captured.is_rust {
+                 continue;
+             }
+             let route = captured.route.as_ref().map_err(|reason| {
+@@ -376,6 +376,7 @@
+ /// One open document as it appeared in the same editor capture as the request target.
+ #[derive(Clone, Debug)]
+ struct CapturedOpenDocument {
++    is_rust: bool,
+     path: PathBuf,
+     document: Option<Arc<EditorDocumentSnapshot>>,
+     route: Result<OpenDocumentRoute, Arc<str>>,
+@@ -437,17 +438,29 @@
+ }
+
+ impl EditorStateHandle {
++    #[cfg(test)]
+     pub(crate) fn open(
+         &self,
+         path: PathBuf,
+         client_version: Option<i32>,
+         text: String,
+     ) -> SequencedLifecycleEvent {
++        self.open_with_language(path, client_version, text, false)
++    }
++
++    pub(crate) fn open_with_language(
++        &self,
++        path: PathBuf,
++        client_version: Option<i32>,
++        text: String,
++        is_rust: bool,
++    ) -> SequencedLifecycleEvent {
++        let is_rust = is_rust || CapturedDocument::is_rust_path(&path);
+         let weak_state = Arc::downgrade(&self.state);
+         self.state
+             .lock()
+             .expect("editor state mutex should not be poisoned")
+-            .open(path, client_version, text, weak_state)
++            .open(path, client_version, text, weak_state, is_rust)
+     }
+
+     pub(crate) fn change(
+@@ -563,6 +576,7 @@
+         client_version: Option<i32>,
+         text: String,
+         weak_state: Weak<Mutex<Self>>,
++        is_rust: bool,
+     ) -> SequencedLifecycleEvent {
+         let session = self.allocate_session();
+         let revision = self.allocate_revision();
+@@ -592,6 +606,7 @@
+             path,
+             DocumentEntry {
+                 open: Some(OpenDocument {
++                    is_rust,
+                     session,
+                     current: Some(document),
+                     route,
+@@ -766,6 +781,7 @@
+             .iter()
+             .filter_map(|(path, entry)| {
+                 entry.open.as_ref().map(|open| CapturedOpenDocument {
++                    is_rust: open.is_rust,
+                     path: path.clone(),
+                     document: open.current.clone(),
+                     route: open.route.analysis_route(),
+@@ -954,6 +970,7 @@
+ /// One open editor session; `current` is absent only when complete text is unavailable.
+ #[derive(Debug)]
+ struct OpenDocument {
++    is_rust: bool,
+     session: OpenDocumentSession,
+     current: Option<Arc<EditorDocumentSnapshot>>,
+     route: SessionRoute,
+--- a/crates/lsp/server/src/ingress/service/mod.rs
++++ b/crates/lsp/server/src/ingress/service/mod.rs
+@@ -104,10 +104,11 @@
+                 let Some(path) = methods::uri_to_path(&params.text_document.uri) else {
+                     return IngressCall::Other;
+                 };
+-                IngressCall::Lifecycle(self.editor.open(
++                IngressCall::Lifecycle(self.editor.open_with_language(
+                     path,
+                     Some(params.text_document.version),
+                     params.text_document.text,
++                    params.text_document.language_id == tower_lsp_server::gen_lsp_types::LanguageKind::Rust,
+                 ))
+             }
+             "textDocument/didChange" => {
+--- a/crates/lsp/server/src/engine_registry/document_owner.rs
++++ b/crates/lsp/server/src/engine_registry/document_owner.rs
+@@ -58,6 +58,11 @@
+         // Ask Cargo for the workspace root from the containing discovery root rather
+         // than from the document directory. Nested rust-toolchain overrides can be older than the
+         // workspace itself and break lightweight routing before analysis gets involved.
++        // The bridge runs a dedicated server per consuming Cargo workspace.
++        if std::env::var_os("RUST_GLANCER_BRIDGE_SINGLE_WORKSPACE").is_some() {
++            return Ok(Self::for_cargo_workspace(inner, path, discovery_workspace));
++        }
++
+         if let Some(workspace_root) = Self::locate_workspace_root(path, &discovery_workspace)?
+             && let Some(owner) = Self::for_cargo_workspace(inner, path, workspace_root)
+         {

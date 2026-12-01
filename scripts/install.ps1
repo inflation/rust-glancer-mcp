@@ -1,0 +1,105 @@
+$ErrorActionPreference = 'Stop'
+$dest = if ($env:RUST_GLANCER_INSTALL_DIR) { $env:RUST_GLANCER_INSTALL_DIR } else { Join-Path $env:LOCALAPPDATA 'rust-glancer-bridge' }
+$bin = if ($env:RUST_GLANCER_BIN_DIR) { $env:RUST_GLANCER_BIN_DIR } else { $dest }
+$tmp = Join-Path ([IO.Path]::GetTempPath()) ([guid]::NewGuid())
+New-Item -Type Directory -Force $dest, $bin, $tmp | Out-Null
+$dest = (Resolve-Path -LiteralPath $dest).ProviderPath
+$bin = (Resolve-Path -LiteralPath $bin).ProviderPath
+try {
+    $archive = Join-Path $tmp 'engine.tar.gz'
+    Invoke-WebRequest 'https://codeload.github.com/rust-glancer/rust-glancer/tar.gz/refs/tags/v0.5.2' -OutFile $archive
+    if ((Get-FileHash $archive -Algorithm SHA256).Hash -ne 'f54bfc2b7777edf80cdf363c9f40051419192a58b73a079adfaed34f313c7eec') { throw 'Engine checksum mismatch' }
+    $source = New-Item -Type Directory (Join-Path $tmp 'engine')
+    tar -xf $archive -C $source.FullName --strip-components=1 --exclude "*/editors/zed/LICENSE-*"
+    if ($LASTEXITCODE -ne 0) { throw 'Invalid engine archive' }
+    $target = "x86_64-pc-windows-msvc"
+    Push-Location $source.FullName
+    try {
+        git apply -- "$PSScriptRoot/rust-language-id.patch"
+        if ($LASTEXITCODE -ne 0) { throw 'Engine compatibility patch failed' }
+        cargo +stable build --target $target --locked --profile dist -p rust-glancer --target-dir "$tmp/target"
+        if ($LASTEXITCODE -ne 0) { throw 'Engine build failed' }
+    } finally { Pop-Location }
+    $builtEngine = "$tmp/target/$target/dist/rust-glancer.exe"
+    if ((& $builtEngine --version) -ne 'rust-glancer 0.5.2') { throw 'Unexpected engine version' }
+    rustup component add rust-src
+    if ($LASTEXITCODE -ne 0) { throw 'rust-src installation failed' }
+    cargo build --target $target --locked --release --manifest-path "$PSScriptRoot/../Cargo.toml" --target-dir "$tmp/target"
+    if ($LASTEXITCODE -ne 0) { throw 'Bridge build failed' }
+    $bridge = "$tmp/target/$target/release/rust-glancer-bridge.exe"
+    & $bridge --help | Out-Null
+    if ($LASTEXITCODE -ne 0) { throw 'Invalid bridge executable' }
+    $user = [Security.Principal.WindowsIdentity]::GetCurrent()
+    $task = "Codex Rust Glancer $($user.User.Value)"
+    $release = Join-Path $dest ("versions/" + [guid]::NewGuid())
+    $pointer = Join-Path $dest 'rust-glancer-active.path'
+    $encoding = New-Object System.Text.UTF8Encoding($false)
+    $changes = New-Object System.Collections.ArrayList
+    # Serialize publication, including legacy launcher migration.
+    $lock = [IO.File]::Open((Join-Path $dest 'install.lock'), 'OpenOrCreate', 'ReadWrite', 'None')
+    function Publish-File($source, $path) {
+        $stage = "$path.$([guid]::NewGuid()).tmp"
+        $backup = $null
+        try {
+            [IO.File]::Copy($source, $stage)
+            if ([IO.File]::Exists($path)) {
+                $backup = "$path.$([guid]::NewGuid()).bak"
+                [IO.File]::Replace($stage, $path, $backup)
+            } else {
+                [IO.File]::Move($stage, $path)
+            }
+            [void]$changes.Add(@{Path=$path; Backup=$backup})
+        } finally { if ([IO.File]::Exists($stage)) { [IO.File]::Delete($stage) } }
+    }
+    $stopped = $false
+    try {
+        New-Item -Type Directory -Force $release | Out-Null
+        $active = Join-Path $release 'rust-glancer-bridge.exe'
+        Copy-Item -LiteralPath $bridge -Destination $active
+        Copy-Item -LiteralPath $builtEngine -Destination $release
+        [IO.File]::WriteAllText("$tmp/location", $pointer, $encoding)
+        [IO.File]::WriteAllText("$tmp/active", $active, $encoding)
+
+        $prior = Get-ScheduledTask -TaskName $task -ErrorAction SilentlyContinue
+        $action = New-ScheduledTaskAction -Execute (Join-Path $dest 'rust-glancer-bridge.exe') -Argument '--shared-server'
+        $settings = New-ScheduledTaskSettingsSet -ExecutionTimeLimit ([TimeSpan]::Zero) -AllowStartIfOnBatteries -DontStopIfGoingOnBatteries
+        $principal = New-ScheduledTaskPrincipal -UserId $user.User.Value -LogonType Interactive -RunLevel Limited
+        if ($prior) {
+            $stopped = $prior.State -eq 'Running'
+            $settings.Enabled = $prior.Settings.Enabled
+        }
+        # Migrate legacy executables once. Later upgrades leave running launchers in place.
+        foreach ($dir in (@($bin, $dest) | Select-Object -Unique)) {
+            $location = Join-Path $dir 'rust-glancer-launcher.location'
+            $configured = [IO.File]::Exists($location)
+            $entries = @()
+            if ($dir -eq $bin) { $entries += 'rust-glancer-query.exe','rust-glancer-mcp.exe' }
+            if ($dir -eq $dest) { $entries += 'rust-glancer-bridge.exe' }
+            foreach ($entry in $entries) {
+                $path = Join-Path $dir $entry
+                if (!$configured -or ![IO.File]::Exists($path)) { Publish-File $bridge $path }
+            }
+            if (!$configured -or [IO.File]::ReadAllText($location) -ne $pointer) {
+                Publish-File "$tmp/location" $location
+            }
+        }
+        $engine = Join-Path $dest 'rust-glancer.exe'
+        if (![IO.File]::Exists($engine) -or (Get-FileHash $engine).Hash -ne (Get-FileHash "$release/rust-glancer.exe").Hash) {
+            Publish-File "$release/rust-glancer.exe" $engine
+        }
+        Publish-File "$tmp/active" $pointer
+        if ($stopped) { Stop-ScheduledTask -InputObject $prior }
+        Register-ScheduledTask -TaskName $task -Action $action -Settings $settings -Principal $principal -Force | Out-Null
+    } catch {
+        for ($i=$changes.Count-1; $i -ge 0; $i--) {
+            $change = $changes[$i]
+            if ($change.Backup) { [IO.File]::Replace($change.Backup, $change.Path, [System.Management.Automation.Language.NullString]::Value) }
+            else { [IO.File]::Delete($change.Path) }
+        }
+        if ($stopped) { Start-ScheduledTask -TaskName $task }
+        Remove-Item -LiteralPath $release -Recurse -Force -ErrorAction SilentlyContinue
+        throw
+    } finally { $lock.Dispose() }
+    foreach ($change in $changes) { if ($change.Backup) { [IO.File]::Delete($change.Backup) } }
+    Write-Output "Installed rust-glancer-mcp and rust-glancer-query in $bin"
+} finally { Remove-Item -Recurse -Force $tmp }
