@@ -112,8 +112,16 @@ Check out the listed revisions and run `cargo fetch --locked` in each checkout t
 
 ```sh
 python3 experiments/benchmark_release.py --checkouts /path/to/checkouts \
-  --bridge /path/to/bridge-executable --engine /path/to/rust-glancer \
+  --bridge /path/to/rust-glancer-mcp --engine /path/to/rust-glancer \
   --output release-workspaces.json
 ```
 
 Each trial starts a fresh host, checks the first cross-crate definition, then measures warm definition and hover queries from the workspace root and the member. It also verifies the definition after an edit in an independent nested crate. It changes a dependency function’s return type and checks that hover in the consuming crate sees the saved type. Cold latency includes indexing and the first request through MCP. The OS file cache can be warm. The report records per-project samples, median and p95, the compiler version, and hashes of both executables. Use `--projects rust` to run only the compiler case.
+
+The Linux x86-64 run below used three fresh hosts per project and ten repetitions per warm workload on each host. Values are medians. [Raw samples and p95](experiments/release-workspaces.json)
+
+| Workspace | Cold definition (s) | Warm root definition (ms) | Warm member hover (ms) | Dependency edit to hover (ms) | Definition after unrelated edit (ms) |
+|---|---:|---:|---:|---:|---:|
+| rust-analyzer | 18.15 | 4.87 | 4.74 | 215.50 | 1190.55 |
+| cargo | 18.92 | 25.09 | 6.94 | 104.72 | 407.81 |
+| rust | 32.89 | 10.06 | 48.20 | 686.73 | 1277.64 |
