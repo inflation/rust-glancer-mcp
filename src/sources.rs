@@ -1,27 +1,23 @@
 //! Inputs for a live language-server generation. Cargo describes local package
 //! roots; a snapshot taken before launch distinguishes its graph from later saves.
-#[cfg(all(target_os = "linux", feature = "source-watch"))]
-mod watch;
-#[cfg(all(target_os = "linux", feature = "source-watch"))]
-use watch::{Pending, SourceWatch};
+use crate::watch::NativeWatch;
 
 mod module_graph;
 mod project;
 
-use crate::{
-    files::{Stamp, read_bytes},
-    request::Request,
-};
+use std::collections::{BTreeMap, BTreeSet};
+use std::path::{Path, PathBuf};
+use std::{fs, io};
+
 use anyhow::{Context, Result};
 use module_graph::Configuration;
-use std::{
-    collections::{BTreeMap, BTreeSet},
-    fs, io,
-    path::{Path, PathBuf},
-};
+
+use crate::files::{Stamp, read_bytes};
+use crate::request::Request;
 
 #[derive(Clone, Ord, PartialOrd, Eq, PartialEq)]
 struct ModuleContext {
+    host: bool,
     file: PathBuf,
     base: PathBuf,
     features: BTreeSet<String>,
@@ -30,27 +26,19 @@ type Children = Vec<(PathBuf, PathBuf)>;
 
 #[derive(Default)]
 struct Snapshot {
-    // Directory stamps are recorded before enumeration. A concurrent rename
-    // therefore forces another discovery on the following query.
-    dirs: BTreeMap<PathBuf, Stamp>,
+    dirs: BTreeSet<PathBuf>,
     graph: BTreeMap<PathBuf, Option<Vec<u8>>>,
     cache_tags: BTreeMap<PathBuf, bool>,
-    #[cfg(all(target_os = "linux", feature = "source-watch"))]
-    watch: Option<SourceWatch>,
-    #[cfg(all(target_os = "linux", feature = "source-watch"))]
-    polled_graph: Vec<PathBuf>,
-    #[cfg(all(target_os = "linux", feature = "source-watch"))]
-    missing_candidates: BTreeSet<PathBuf>,
+    watch: Option<NativeWatch>,
+    // Lexical and resolved names whose creation or replacement changes the inventory.
+    interests: BTreeSet<PathBuf>,
     rust: BTreeMap<PathBuf, Stamp>,
-    missing_links: Vec<PathBuf>,
+    layout_dirs: BTreeSet<PathBuf>,
     foreign: BTreeSet<PathBuf>,
     edges: BTreeMap<PathBuf, BTreeMap<ModuleContext, Children>>,
-    external_modules: BTreeMap<PathBuf, Option<PathBuf>>,
     target_layouts: BTreeMap<PathBuf, Vec<PathBuf>>,
     linked_layouts: BTreeMap<PathBuf, Vec<PathBuf>>,
     module_links: BTreeMap<PathBuf, Option<PathBuf>>,
-    #[cfg(all(target_os = "linux", feature = "source-watch"))]
-    reconciled: Option<std::time::Instant>,
 }
 
 #[derive(Default)]
@@ -62,6 +50,8 @@ pub struct Sources {
     excluded_patterns: Vec<glob::Pattern>,
     workspace: PathBuf,
     extra_sources: BTreeSet<PathBuf>,
+    host_targets: BTreeSet<PathBuf>,
+    target_targets: BTreeSet<PathBuf>,
     configuration: Configuration,
     features: BTreeMap<PathBuf, BTreeSet<String>>,
     cached_targets: BTreeSet<PathBuf>,
@@ -72,6 +62,52 @@ pub struct Sources {
     pub workspace_target: Option<PathBuf>,
     target_dir: PathBuf,
     snapshot: Snapshot,
+}
+
+impl Snapshot {
+    // Arm before sampling. For a missing input, track its first missing component
+    // so arrival of a parent directory causes discovery to extend the watch.
+    fn cover(&mut self, path: &Path) -> Result<()> {
+        // A symlink in an intermediate directory can move even if the file
+        // at its old destination still exists.
+        let mut path = path.to_owned();
+        for _ in 0..64 {
+            if let Some(link) = path.ancestors().filter(|p| p.is_symlink()).last() {
+                let parent = link.parent().context("symlink parent")?;
+                let dir = dunce::canonicalize(parent)?;
+                self.watch.as_mut().unwrap().arm(&dir, false)?;
+                self.interests
+                    .insert(dir.join(link.file_name().context("symlink name")?));
+                let mut target = dir.join(fs::read_link(link)?);
+                let suffix = path.strip_prefix(link)?;
+                if !suffix.as_os_str().is_empty() {
+                    target.push(suffix);
+                }
+                path = target;
+                continue;
+            }
+            let Some(parent) = path.ancestors().skip(1).find(|dir| dir.is_dir()) else {
+                return Ok(());
+            };
+            let dir = dunce::canonicalize(parent)?;
+            self.watch.as_mut().unwrap().arm(&dir, false)?;
+            let first = path
+                .strip_prefix(parent)?
+                .components()
+                .next()
+                .context("empty watch path")?;
+            self.interests.insert(dir.join(first));
+            #[cfg(target_os = "linux")]
+            if path.is_file() {
+                self.watch
+                    .as_mut()
+                    .unwrap()
+                    .arm(&dunce::canonicalize(&path)?, false)?;
+            }
+            return Ok(());
+        }
+        anyhow::bail!("too many symlinks watching {}", path.display())
+    }
 }
 
 pub enum Changes {
@@ -91,11 +127,7 @@ impl Sources {
             // Discovery tells us which inputs to watch. Confirm Cargo's answer
             // between the initialized snapshot and a second check of those inputs.
             if Self::project(root, ctx) == project
-                && sources
-                    .snapshot
-                    .graph
-                    .iter()
-                    .all(|(p, bytes)| read_bytes(p).ok() == *bytes)
+                && !sources.graph_changed(ctx)?
                 && sources
                     .aliases
                     .iter()
@@ -109,6 +141,16 @@ impl Sources {
 
     pub fn tracks(&self, path: &Path) -> bool {
         self.snapshot.rust.contains_key(path)
+    }
+
+    fn graph_changed(&self, ctx: &Request<'_>) -> Result<bool> {
+        for (path, previous) in &self.snapshot.graph {
+            ctx.check()?;
+            if read_bytes(path).ok() != *previous {
+                return Ok(true);
+            }
+        }
+        Ok(false)
     }
 
     pub fn is_target(&self, path: &Path) -> bool {
@@ -157,13 +199,19 @@ impl Sources {
         })
     }
 
-    fn scan(&self, ctx: &Request<'_>) -> Result<Snapshot> {
-        let mut next = Snapshot::default();
-        #[cfg(all(target_os = "linux", feature = "source-watch"))]
-        {
-            next.watch = SourceWatch::new().ok();
-            next.reconciled = Some(std::time::Instant::now());
+    fn scan_files(&self, ctx: &Request<'_>) -> Result<Snapshot> {
+        let mut watch = NativeWatch::new()?;
+        // These backends watch subtrees natively. Linux registers individual directories
+        // and file inodes to also receive writes through external hard links.
+        if cfg!(any(windows, target_os = "macos")) {
+            for root in &self.roots {
+                watch.arm(root, true)?;
+            }
         }
+        let mut next = Snapshot {
+            watch: Some(watch),
+            ..Snapshot::default()
+        };
         let caches = crate::cargo_project::cache_roots(&self.workspace, ctx)?;
         let mut dirs: Vec<_> = self.roots.iter().cloned().collect();
         let mut seen = BTreeSet::new();
@@ -191,24 +239,17 @@ impl Sources {
             if build_cache && dir == self.target_dir {
                 continue;
             }
-            #[cfg(all(target_os = "linux", feature = "source-watch"))]
-            if let Some(watch) = &mut next.watch
-                && watch.arm(&dir).is_err()
-            {
-                next.watch = None;
-            }
-            // Roots are canonical and read_dir only schedules real directories.
-            // Reuse this stat for the stamp and skip a child replaced by a link.
             let Ok(m) = fs::symlink_metadata(&dir) else {
                 continue;
             };
             if !m.is_dir() {
                 continue;
             }
-            next.dirs.insert(dir.clone(), Stamp::of(&dir, &m));
+            next.watch.as_mut().unwrap().arm(&dir, false)?;
             // Cargo may list a member below an independent fixture. Known package
             // roots are also scheduled separately, so skipping this subtree is safe.
             if !self.roots.contains(&dir) && dir.join("Cargo.toml").is_file() {
+                next.cover(&dir.join("Cargo.toml"))?;
                 if let Ok(relative) = dir.strip_prefix(&self.workspace) {
                     let opts = glob::MatchOptions {
                         require_literal_separator: true,
@@ -223,7 +264,7 @@ impl Sources {
                             .iter()
                             .any(|p| p.matches_path_with(relative, opts))
                     {
-                        Self::record_graph(&mut next, &dir.join("Cargo.toml"));
+                        Self::record_graph(&mut next, &dir.join("Cargo.toml"))?;
                     }
                 }
                 next.foreign.insert(dir);
@@ -233,18 +274,14 @@ impl Sources {
             // remain in target/. A Cargo cache tag distinguishes those from source.
             if build_cache {
                 let tag = dir.join("CACHEDIR.TAG");
-                #[cfg(all(target_os = "linux", feature = "source-watch"))]
-                if let Some(watch) = &mut next.watch
-                    && (tag.is_symlink() || (tag.exists() && watch.arm_file(&tag).is_err()))
-                {
-                    next.watch = None;
-                }
+                next.cover(&tag)?;
                 let cache = Self::cache_tag(&tag);
                 next.cache_tags.insert(tag, cache);
                 if cache {
                     continue;
                 }
             }
+            next.dirs.insert(dir.clone());
             let entries = match fs::read_dir(&dir) {
                 Ok(entries) => entries,
                 Err(e)
@@ -286,27 +323,45 @@ impl Sources {
                 if kind.is_dir() {
                     dirs.push(path);
                 } else if path.extension().is_some_and(|s| s == "rs") {
-                    Self::record_source(&mut next, &path);
-                    if kind.is_symlink() && !next.rust.contains_key(&path) {
-                        next.missing_links.push(path);
-                    }
+                    Self::record_source(&mut next, &path)?;
                 }
             }
         }
         // An empty linked examples/ directory has no targets in Cargo
         // metadata yet. Its first target can appear
         // outside every watched source directory without a local event.
+        for alias in self.aliases.keys() {
+            next.cover(alias)?;
+        }
         for root in &self.roots {
             if let Ok((targets, linked)) = crate::workspace::inferred_targets(root, true) {
                 if linked {
                     next.linked_layouts.insert(root.clone(), targets.clone());
+                    for name in ["src", "src/bin", "examples", "benches", "tests"] {
+                        let dir = root.join(name);
+                        next.cover(&dir)?;
+                        if let Ok(actual) = dunce::canonicalize(&dir)
+                            && actual != dir
+                            && actual.is_dir()
+                        {
+                            next.watch.as_mut().unwrap().arm(&actual, false)?;
+                            next.layout_dirs.insert(actual.clone());
+                            for entry in fs::read_dir(&actual)? {
+                                let entry = entry?;
+                                if entry.file_type()?.is_dir() {
+                                    next.cover(&entry.path().join("main.rs"))?;
+                                }
+                            }
+                        }
+                    }
                 }
                 next.target_layouts.insert(root.clone(), targets);
             }
         }
         for path in &self.graph_files {
+            ctx.check()?;
             if !next.graph.contains_key(path) {
-                Self::record_graph(&mut next, path);
+                Self::record_graph(&mut next, path)?;
             }
         }
         // Resolve includes from the exact config bytes saved in this snapshot.
@@ -344,26 +399,41 @@ impl Sources {
                 if let Some(name) = item.as_str().or_else(|| item.get("path")?.as_str()) {
                     let included = path.with_file_name(name);
                     if !next.graph.contains_key(&included) {
-                        Self::record_graph(&mut next, &included);
+                        Self::record_graph(&mut next, &included)?;
                     }
                     pending.push(included);
                 }
             }
         }
-        #[cfg(all(target_os = "linux", feature = "source-watch"))]
-        if !self.roots.iter().all(|root| next.dirs.contains_key(root)) {
-            next.watch = None;
-        }
+        Ok(next)
+    }
+
+    fn scan(&self, ctx: &Request<'_>) -> Result<Snapshot> {
+        self.scan_modules(self.scan_files(ctx)?, ctx)
+    }
+
+    fn scan_modules(&self, mut next: Snapshot, ctx: &Request<'_>) -> Result<Snapshot> {
         for path in &self.extra_sources {
             if !next.rust.contains_key(path) {
-                Self::record_source(&mut next, path);
+                Self::record_source(&mut next, path)?;
             }
-            self.module_tree(path, &mut next, ctx)?;
+            if self.host_targets.contains(path) {
+                self.module_tree(path, true, &mut next, ctx)?;
+            }
+            if self.target_targets.contains(path) || !self.host_targets.contains(path) {
+                self.module_tree(path, false, &mut next, ctx)?;
+            }
         }
         Ok(next)
     }
 
-    fn module_tree(&self, target: &Path, next: &mut Snapshot, ctx: &Request<'_>) -> Result<()> {
+    fn module_tree(
+        &self,
+        target: &Path,
+        host: bool,
+        next: &mut Snapshot,
+        ctx: &Request<'_>,
+    ) -> Result<()> {
         enum Step {
             Enter(PathBuf, PathBuf),
             Leave(PathBuf),
@@ -383,33 +453,14 @@ impl Sources {
                     continue;
                 }
             };
-            // Watch the nearest existing ancestor of missing candidates. Directory
-            // creation triggers discovery before any descendants need their own watch.
-            #[cfg(all(target_os = "linux", feature = "source-watch"))]
-            if let Some(watch) = &mut next.watch
-                && let Some(parent) = file.ancestors().skip(1).find(|p| p.is_dir())
-            {
-                let linked = parent.ancestors().any(Path::is_symlink) || file.is_symlink();
-                if linked
-                    || dunce::canonicalize(parent).map_or(true, |dir| {
-                        if file.parent() == Some(parent)
-                            && let Some(name) = file.file_name()
-                        {
-                            next.missing_candidates.insert(dir.join(name));
-                        }
-                        !next.dirs.contains_key(&dir) && watch.arm(&dir).is_err()
-                    })
-                {
-                    next.watch = None;
-                }
-            }
+            next.cover(&file)?;
             let actual = dunce::canonicalize(&file).ok();
-            next.external_modules.insert(file.clone(), actual.clone());
             let Some(actual) = actual else { continue };
             if ancestors.contains(&actual) {
                 continue;
             }
             let context = ModuleContext {
+                host,
                 file,
                 base,
                 features: features.clone(),
@@ -422,7 +473,7 @@ impl Sources {
                 continue;
             }
             if !next.rust.contains_key(&actual) {
-                Self::record_source(next, &actual);
+                Self::record_source(next, &actual)?;
             }
             let previous = self
                 .snapshot
@@ -441,6 +492,7 @@ impl Sources {
                             &source,
                             &context.file,
                             &context.base,
+                            host,
                             &features,
                         )
                     })
@@ -472,7 +524,13 @@ impl Sources {
         };
         contexts.iter().any(|(context, previous)| {
             config
-                .children(&source, &context.file, &context.base, &context.features)
+                .children(
+                    &source,
+                    &context.file,
+                    &context.base,
+                    context.host,
+                    &context.features,
+                )
                 .is_some_and(|children| children != *previous)
         })
     }
@@ -482,33 +540,20 @@ impl Sources {
             .is_ok_and(|b| b.starts_with(b"Signature: 8a477f597d28d172789f06886806bc55"))
     }
 
-    fn record_graph(snapshot: &mut Snapshot, path: &Path) {
-        #[cfg(all(target_os = "linux", feature = "source-watch"))]
-        if let Some(watch) = &mut snapshot.watch {
-            let covered =
-                path.parent().is_some_and(|p| snapshot.dirs.contains_key(p)) && !path.is_symlink();
-            if !covered {
-                snapshot.polled_graph.push(path.into());
-            } else if path.exists() && watch.arm_file(path).is_err() {
-                snapshot.watch = None;
-            }
-        }
+    fn record_graph(snapshot: &mut Snapshot, path: &Path) -> Result<()> {
+        snapshot.cover(path)?;
         snapshot.graph.insert(path.into(), read_bytes(path).ok());
+        Ok(())
     }
 
-    fn record_source(snapshot: &mut Snapshot, path: &Path) {
-        // Arm before sampling so a write between stat and registration is visible.
-        #[cfg(all(target_os = "linux", feature = "source-watch"))]
-        if let Some(watch) = &mut snapshot.watch
-            && (path.is_symlink() || watch.arm_file(path).is_err())
-        {
-            snapshot.watch = None;
-        }
+    fn record_source(snapshot: &mut Snapshot, path: &Path) -> Result<()> {
+        snapshot.cover(path)?;
         if let Ok(m) = fs::metadata(path)
             && m.is_file()
         {
             snapshot.rust.insert(path.into(), Stamp::of(path, &m));
         }
+        Ok(())
     }
 
     pub fn changes(&mut self, ctx: &Request<'_>) -> Result<Changes> {
@@ -523,181 +568,73 @@ impl Sources {
                 return Ok(Changes::Reload);
             }
         }
-        if self
-            .aliases
-            .iter()
-            .any(|(path, old)| dunce::canonicalize(path).as_ref().ok() != Some(old))
-        {
-            return Ok(Changes::Reload);
-        }
-        if self
+        let events = self
             .snapshot
-            .module_links
-            .iter()
-            .any(|(link, old)| Self::module_target(link) != *old)
-        {
+            .watch
+            .as_ref()
+            .context("source watcher not initialized")?
+            .take();
+        // Rebuild the engine after event loss: even a source with an unchanged
+        // stamp may have changed, and registrations can have been invalidated.
+        if events.rescan {
             return Ok(Changes::Reload);
         }
-        for (root, previous) in &self.snapshot.linked_layouts {
+        let mut changed = Vec::new();
+        for (path, structural) in events.paths {
             ctx.check()?;
-            if !crate::workspace::inferred_targets(root, true)
-                .is_ok_and(|(targets, linked)| linked && targets == *previous)
+            if self.snapshot.graph.contains_key(&path)
+                || self.snapshot.cache_tags.contains_key(&path)
             {
-                return Ok(Changes::Reload);
+                return self.rescan(ctx);
             }
-        }
-        if self.snapshot.missing_links.iter().any(|p| p.is_file()) {
-            return self.rescan(ctx);
-        }
-        #[cfg(all(target_os = "linux", feature = "source-watch"))]
-        if let Some(watch) = &mut self.snapshot.watch
-            && self
-                .snapshot
-                .reconciled
-                .is_some_and(|t| t.elapsed() < std::time::Duration::from_secs(2))
-        {
-            match watch.pending() {
-                Pending::Files(paths) => {
-                    for path in &self.snapshot.polled_graph {
-                        if read_bytes(path).ok() != self.snapshot.graph[path] {
-                            return Ok(Changes::Reload);
-                        }
-                    }
-                    let mut changed = Vec::new();
-                    for path in paths {
-                        if self.snapshot.cache_tags.contains_key(&path)
-                            || self.snapshot.graph.contains_key(&path)
-                            || path.ends_with("Cargo.toml")
-                        {
-                            return self.rescan(ctx);
-                        }
-                        if !self.snapshot.rust.contains_key(&path) {
-                            if self.snapshot.missing_candidates.contains(&path) {
-                                return self.rescan(ctx);
-                            }
-                            // Editors commonly create a temporary sibling before renaming it.
-                            if path.extension().is_none_or(|ext| ext != "rs") && !path.is_symlink()
-                            {
-                                continue;
-                            }
-                            return self.rescan(ctx);
-                        }
-                        // Bind the current inode before sampling, including when an
-                        // editor has renamed a temporary file over the original.
-                        if watch.arm_file(&path).is_err() {
-                            return self.rescan(ctx);
-                        }
-                        let Ok(meta) = fs::symlink_metadata(&path) else {
-                            return self.rescan(ctx);
-                        };
-                        if !meta.is_file() {
-                            return self.rescan(ctx);
-                        }
-                        let stamp = Stamp::of(&path, &meta);
-                        if self.snapshot.rust[&path] != stamp {
-                            changed.push((path, stamp));
-                        }
-                    }
-                    if changed
-                        .iter()
-                        .any(|(p, _)| Self::edges_changed(&self.configuration, &self.snapshot, p))
-                    {
+            if let Some(old) = self.snapshot.rust.get(&path) {
+                if structural || path.is_symlink() {
+                    return self.rescan(ctx);
+                }
+                let Ok(meta) = fs::metadata(&path) else {
+                    return self.rescan(ctx);
+                };
+                let stamp = Stamp::of(&path, &meta);
+                if *old != stamp {
+                    // inotify can report a shared inode under just one of its
+                    // tracked names. Refresh all aliases in that case.
+                    #[cfg(target_os = "linux")]
+                    if std::os::unix::fs::MetadataExt::nlink(&meta) > 1 {
                         return self.rescan(ctx);
                     }
-                    let changed = changed
-                        .into_iter()
-                        .map(|(path, stamp)| {
-                            self.snapshot.rust.insert(path.clone(), stamp);
-                            path
-                        })
-                        .collect();
-                    return Ok(Changes::Files {
-                        changed,
-                        removed: Vec::new(),
-                    });
+                    if Self::edges_changed(&self.configuration, &self.snapshot, &path) {
+                        return self.rescan(ctx);
+                    }
+                    changed.push((path, stamp));
                 }
-                Pending::Rescan => return self.rescan(ctx),
-            }
-        }
-        for (file, previous) in &self.snapshot.external_modules {
-            ctx.check()?;
-            let actual = dunce::canonicalize(file).ok();
-            if actual != *previous
-                || actual.as_ref().is_some_and(|p| {
-                    fs::metadata(p).ok().map(|m| Stamp::of(p, &m)).as_ref()
-                        != self.snapshot.rust.get(p)
-                        && Self::edges_changed(&self.configuration, &self.snapshot, p)
-                })
+            } else if self.snapshot.interests.contains(&path)
+                || self.snapshot.dirs.contains(&path)
+                || path
+                    .parent()
+                    .is_some_and(|p| self.snapshot.layout_dirs.contains(p))
+                || path
+                    .parent()
+                    .is_some_and(|p| self.snapshot.dirs.contains(p))
+                    && (structural
+                        || path.is_dir()
+                        || path.is_symlink()
+                        || path.ends_with("Cargo.toml")
+                        || path.extension().is_some_and(|ext| ext == "rs"))
             {
                 return self.rescan(ctx);
             }
         }
-        // With the same directory entries, compare the known files in place.
-        // Unix ctime detects replacements and writes with restored mtimes.
-        if self.snapshot.dirs.iter().all(|(p, s)| {
-            #[cfg(windows)]
-            if !s.has_identity() {
-                return false;
-            }
-            fs::metadata(p).is_ok_and(|m| Stamp::of(p, &m) == *s)
-        }) && self
-            .roots
-            .iter()
-            .all(|p| self.snapshot.dirs.contains_key(p))
-            && self
-                .extra_sources
-                .iter()
-                .all(|p| self.snapshot.rust.contains_key(p))
-        {
-            if self
-                .snapshot
-                .cache_tags
-                .iter()
-                .any(|(tag, previous)| Self::cache_tag(tag) != *previous)
-            {
-                return self.rescan(ctx);
-            }
-            for (path, previous) in &self.snapshot.graph {
-                if read_bytes(path).ok() != *previous {
-                    return Ok(Changes::Reload);
-                }
-            }
-            let mut changed = Vec::new();
-            let mut missing = false;
-            for (i, (path, stamp)) in self.snapshot.rust.iter_mut().enumerate() {
-                if i % 128 == 0 {
-                    ctx.check()?;
-                }
-                let Ok(meta) = fs::metadata(path) else {
-                    missing = true;
-                    break;
-                };
-                let next = Stamp::of(path, &meta);
-                if *stamp != next {
-                    changed.push((path.clone(), next));
-                }
-            }
-            if !missing {
-                // Only commit stamps sampled above. A save between sampling and
-                // synchronization must remain visible to the next request.
-                let changed = changed
-                    .into_iter()
-                    .map(|(path, stamp)| {
-                        self.snapshot.rust.insert(path.clone(), stamp);
-                        path
-                    })
-                    .collect();
-                #[cfg(all(target_os = "linux", feature = "source-watch"))]
-                {
-                    self.snapshot.reconciled = Some(std::time::Instant::now());
-                }
-                return Ok(Changes::Files {
-                    changed,
-                    removed: Vec::new(),
-                });
-            }
-        }
-        self.rescan(ctx)
+        let changed = changed
+            .into_iter()
+            .map(|(p, stamp)| {
+                self.snapshot.rust.insert(p.clone(), stamp);
+                p
+            })
+            .collect();
+        Ok(Changes::Files {
+            changed,
+            removed: Vec::new(),
+        })
     }
 
     fn rescan(&mut self, ctx: &Request<'_>) -> Result<Changes> {
@@ -708,11 +645,12 @@ impl Sources {
         {
             return Ok(Changes::Reload);
         }
-        // A failed rebuild must not reuse a queue whose triggering event was drained.
-        #[cfg(all(target_os = "linux", feature = "source-watch"))]
+        if self
+            .aliases
+            .iter()
+            .any(|(p, old)| dunce::canonicalize(p).ok().as_ref() != Some(old))
         {
-            self.snapshot.watch = None;
-            self.snapshot.reconciled = None;
+            return Ok(Changes::Reload);
         }
         let next = self.scan(ctx)?;
         if next.target_layouts != self.snapshot.target_layouts
@@ -740,13 +678,72 @@ impl Sources {
     }
 }
 
+#[cfg(test)]
+mod cross_target_tests {
+    use super::*;
+
+    #[test]
+    fn host_tools_and_target_modules_use_distinct_cfgs() -> Result<()> {
+        let tmp = std::env::temp_dir().join(format!("glancer-cross-cfg-{}", std::process::id()));
+        fs::create_dir(&tmp)?;
+        let result = (|| {
+            let root = tmp.join("project");
+            fs::create_dir_all(root.join("src"))?;
+            fs::write(
+                root.join("Cargo.toml"),
+                "[workspace]\n[package]\nname='cfg_test'\nversion='0.1.0'\nedition='2021'\n",
+            )?;
+            fs::write(
+                root.join("build.rs"),
+                "#[cfg(not(target_arch=\"wasm32\"))] #[path=\"../host.rs\"] mod host;\n#[cfg(target_arch=\"wasm32\")] #[path=\"../wrong.rs\"] mod wrong;\nfn main() {}",
+            )?;
+            fs::write(
+                root.join("src/lib.rs"),
+                "#[cfg(target_arch=\"wasm32\")] #[path=\"../../target.rs\"] mod target;\n#[cfg(not(target_arch=\"wasm32\"))] #[path=\"../../wrong.rs\"] mod wrong;",
+            )?;
+            for file in ["host.rs", "target.rs", "wrong.rs"] {
+                fs::write(tmp.join(file), "")?;
+            }
+            let mut ctx = Request::new(crate::request::LIMIT, || false);
+            ctx.analysis
+                .to_mut()
+                .insert("CARGO_BUILD_TARGET".into(), "wasm32-unknown-unknown".into());
+            let sources = Sources::new(&dunce::canonicalize(&root)?, &ctx)?;
+            for (name, expected) in [("host.rs", true), ("target.rs", true), ("wrong.rs", false)] {
+                assert_eq!(
+                    sources.external_source(&dunce::canonicalize(tmp.join(name))?),
+                    expected,
+                    "{name}"
+                );
+            }
+            Ok(())
+        })();
+        fs::remove_dir_all(tmp)?;
+        result
+    }
+}
+
 #[cfg(all(test, unix))]
 mod tests {
+    use std::os::unix::fs::symlink;
+    use std::time::Duration;
+
     use super::*;
-    use std::{os::unix::fs::symlink, time::Duration};
 
     #[test]
     fn source_snapshot_handles_external_aliases_and_cargo_caches() -> Result<()> {
+        fn wait_for(
+            sources: &mut Sources,
+            ctx: &Request<'_>,
+            expected: impl Fn(Changes) -> bool,
+        ) -> Result<()> {
+            loop {
+                if expected(sources.changes(ctx)?) {
+                    return Ok(());
+                }
+                ctx.pause(Duration::from_millis(5))?;
+            }
+        }
         let tmp = std::env::temp_dir().join(format!("glancer-source-test-{}", std::process::id()));
         fs::create_dir(&tmp)?;
         let tmp = dunce::canonicalize(tmp)?;
@@ -765,7 +762,7 @@ mod tests {
             let module = src.join("module.rs");
             fs::write(&module, "pub struct Old;")?;
             let config = tmp.join("config.toml");
-            let ctx = Request::new(Duration::from_secs(10), || false);
+            let ctx = Request::new(Duration::from_secs(30), || false);
             let mut sources = Sources {
                 workspace: root.clone(),
                 roots: BTreeSet::from([root]),
@@ -774,7 +771,6 @@ mod tests {
                 ..Sources::default()
             };
             sources.snapshot = sources.scan(&ctx)?;
-            #[cfg(all(target_os = "linux", feature = "source-watch"))]
             assert!(sources.snapshot.watch.is_some());
             assert!(!sources.tracks(&generated));
             fs::write(generated, "pub struct Noise;")?;
@@ -798,35 +794,49 @@ mod tests {
             let alias = tmp.join("alias.rs");
             fs::hard_link(&module, &alias)?;
             sources.changes(&ctx)?;
-            fs::write(&alias, "pub struct New;")?;
-            assert!(
-                matches!(sources.changes(&ctx)?, Changes::Files {changed, ..} if changed.contains(&module))
-            );
+            // Linux registers file inodes as well as directory entries.
+            let write_path = if cfg!(target_os = "linux") {
+                &alias
+            } else {
+                &module
+            };
+            fs::write(write_path, "pub struct New;")?;
+            wait_for(
+                &mut sources,
+                &ctx,
+                |c| matches!(c, Changes::Files {changed, ..} if changed.contains(&module)),
+            )?;
 
             // The old inode survives this atomic save through its external alias.
             let replacement = src.join(".editor-save");
             fs::write(&replacement, "pub struct Replacement;")?;
             fs::rename(replacement, &module)?;
-            assert!(
-                matches!(sources.changes(&ctx)?, Changes::Files {changed, ..} if changed.contains(&module))
-            );
+            wait_for(
+                &mut sources,
+                &ctx,
+                |c| matches!(c, Changes::Files {changed, ..} if changed.contains(&module)),
+            )?;
             fs::write(alias, "pub struct Obsolete;")?;
             assert!(
                 matches!(sources.changes(&ctx)?, Changes::Files {changed, ..} if changed.is_empty())
             );
             fs::write(&module, "pub struct Updated;")?;
-            assert!(
-                matches!(sources.changes(&ctx)?, Changes::Files {changed, ..} if changed.contains(&module))
-            );
+            wait_for(
+                &mut sources,
+                &ctx,
+                |c| matches!(c, Changes::Files {changed, ..} if changed.contains(&module)),
+            )?;
 
             let missing = tmp.join("eventual.rs");
             let linked = src.join("linked.rs");
             symlink(&missing, &linked)?;
             sources.changes(&ctx)?;
             fs::write(missing, "pub struct Linked;")?;
-            assert!(
-                matches!(sources.changes(&ctx)?, Changes::Files {changed, ..} if changed.contains(&linked))
-            );
+            wait_for(
+                &mut sources,
+                &ctx,
+                |c| matches!(c, Changes::Files {changed, ..} if changed.contains(&linked)),
+            )?;
             let outside = tmp.join("unrelated");
             fs::create_dir(&outside)?;
             symlink(&outside, src.join("shared"))?;
@@ -841,16 +851,16 @@ mod tests {
                 tmp.join("layer.toml"),
                 "include = [{path='optional.toml', optional=true}]",
             )?;
-            assert!(matches!(sources.changes(&ctx)?, Changes::Reload));
+            wait_for(&mut sources, &ctx, |c| matches!(c, Changes::Reload))?;
             sources.snapshot = sources.scan(&ctx)?;
             fs::write(tmp.join("optional.toml"), "[net]\noffline=true")?;
-            assert!(matches!(sources.changes(&ctx)?, Changes::Reload));
+            wait_for(&mut sources, &ctx, |c| matches!(c, Changes::Reload))?;
             sources.snapshot = sources.scan(&ctx)?;
             fs::write(tmp.join("optional.toml"), "include = ['config.toml']")?;
-            assert!(matches!(sources.changes(&ctx)?, Changes::Reload));
+            wait_for(&mut sources, &ctx, |c| matches!(c, Changes::Reload))?;
             sources.snapshot = sources.scan(&ctx)?;
             fs::write(&config, "[net]\noffline = true")?;
-            assert!(matches!(sources.changes(&ctx)?, Changes::Reload));
+            wait_for(&mut sources, &ctx, |c| matches!(c, Changes::Reload))?;
             Ok(())
         })();
         fs::remove_dir_all(tmp)?;

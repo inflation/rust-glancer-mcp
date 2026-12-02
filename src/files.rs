@@ -1,9 +1,7 @@
-use std::{
-    fs,
-    io::{self, Read},
-    path::Path,
-    time::SystemTime,
-};
+use std::fs;
+use std::io::{self, Read};
+use std::path::Path;
+use std::time::SystemTime;
 
 // Source paths can change type during a save. Opening a FIFO must never
 // suspend the workspace worker while it waits for a writer.
@@ -46,10 +44,6 @@ pub(crate) struct Stamp {
 }
 
 impl Stamp {
-    #[cfg(windows)]
-    pub(crate) fn has_identity(&self) -> bool {
-        self.identity.is_some()
-    }
     pub(crate) fn of(_path: &Path, m: &fs::Metadata) -> Self {
         #[cfg(unix)]
         use std::os::unix::fs::MetadataExt;
@@ -73,9 +67,10 @@ enum WindowsStamp {
 
 #[cfg(windows)]
 fn windows_stamp(path: &Path, regular_file: bool) -> Option<WindowsStamp> {
-    use sha2::{Digest, Sha256};
     use std::os::windows::fs::OpenOptionsExt;
     use std::os::windows::io::AsRawHandle;
+
+    use sha2::{Digest, Sha256};
     use windows_sys::Win32::Storage::FileSystem::*;
     let file = fs::OpenOptions::new()
         .access_mode(FILE_READ_ATTRIBUTES)

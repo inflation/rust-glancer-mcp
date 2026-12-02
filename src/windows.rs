@@ -1,31 +1,31 @@
-use crate::host::Host;
+use std::fs::{File, OpenOptions};
+use std::io::{self, ErrorKind, Read, Write};
+use std::os::windows::fs::OpenOptionsExt;
+use std::os::windows::io::{AsRawHandle, FromRawHandle, OwnedHandle};
+use std::os::windows::process::CommandExt;
+use std::process::{Child, Command, Stdio};
+use std::ptr::{null, null_mut};
+use std::sync::{Arc, OnceLock};
+use std::thread;
+use std::time::{Duration, Instant};
+
 use anyhow::{Context, Result, bail, ensure};
-use std::{
-    fs::{File, OpenOptions},
-    io::{self, ErrorKind, Read, Write},
-    os::windows::{
-        fs::OpenOptionsExt,
-        io::{AsRawHandle, FromRawHandle, OwnedHandle},
-        process::CommandExt,
-    },
-    process::{Child, Command},
-    ptr::{null, null_mut},
-    sync::{Arc, OnceLock},
-    thread,
-    time::{Duration, Instant},
-};
-use windows_sys::Win32::{
-    Foundation::*,
-    Security::{Authorization::*, SECURITY_ATTRIBUTES},
-    Storage::FileSystem::*,
-    System::{Diagnostics::ToolHelp::*, JobObjects::*, Pipes::*, Threading::*},
-};
+use windows_sys::Win32::Foundation::*;
+use windows_sys::Win32::Security::Authorization::*;
+use windows_sys::Win32::Security::SECURITY_ATTRIBUTES;
+use windows_sys::Win32::Storage::FileSystem::*;
+use windows_sys::Win32::System::Diagnostics::ToolHelp::*;
+use windows_sys::Win32::System::JobObjects::*;
+use windows_sys::Win32::System::Pipes::*;
+use windows_sys::Win32::System::Threading::*;
+
+use crate::host::Host;
 
 // Installed entry points are stable executables. Only the small version
 // pointer is replaced on upgrade, so an open MCP process cannot lock it.
 pub fn launch_installed() -> Result<Option<i32>> {
     let exe = std::env::current_exe()?;
-    let pointer_file = exe.with_file_name("rust-glancer-mcp-launcher.location");
+    let pointer_file = exe.with_file_name("rust-glancer-mcp-launcher-v2.location");
     let location = match std::fs::read_to_string(&pointer_file) {
         Ok(path) => path,
         Err(e) if e.kind() == ErrorKind::NotFound => return Ok(None),
@@ -37,8 +37,9 @@ pub fn launch_installed() -> Result<Option<i32>> {
         cmd.arg("query");
     }
     cmd.args(std::env::args_os().skip(1));
-    let (mut child, _job) = spawn_engine(&mut cmd)?;
-    Ok(Some(child.wait()?.code().unwrap_or(1)))
+    // The launcher must let a shared host outlive the CLI or MCP client.
+    // The host still puts each language server in its own kill-on-close job.
+    Ok(Some(cmd.status()?.code().unwrap_or(1)))
 }
 
 fn identity(ctx: &crate::request::Request<'_>) -> Result<String> {
@@ -67,6 +68,7 @@ fn name(sid: &str) -> String {
 fn wide(s: &str) -> Vec<u16> {
     s.encode_utf16().chain(Some(0)).collect()
 }
+const PIPE_BUFFER_SIZE: u32 = 64 * 1024;
 pub struct ClientStream(File);
 pub fn retry_io() {
     thread::sleep(Duration::from_millis(1));
@@ -96,7 +98,11 @@ impl Read for ClientStream {
 }
 impl Write for ClientStream {
     fn write(&mut self, buf: &[u8]) -> io::Result<usize> {
-        match self.0.write(buf) {
+        // A nonblocking write larger than the entire pipe may never make progress.
+        match self
+            .0
+            .write(&buf[..buf.len().min(PIPE_BUFFER_SIZE as usize)])
+        {
             Ok(0) if !buf.is_empty() => Err(ErrorKind::WouldBlock.into()),
             result => result,
         }
@@ -107,38 +113,35 @@ impl Write for ClientStream {
 }
 
 pub fn connect(ctx: &crate::request::Request<'_>) -> Result<ClientStream> {
-    let sid = identity(ctx)?;
+    let path = name(&identity(ctx)?);
     let deadline = Instant::now() + Duration::from_secs(30);
     let mut started = false;
     loop {
         ctx.check()?;
-        match OpenOptions::new()
-            .read(true)
-            .write(true)
-            .security_qos_flags(SECURITY_ANONYMOUS | SECURITY_SQOS_PRESENT)
-            .open(name(&sid))
-        {
+        match open_pipe(&path) {
             Ok(f) => {
-                if unsafe {
-                    SetNamedPipeHandleState(f.as_raw_handle(), &PIPE_NOWAIT, null_mut(), null_mut())
-                } == 0
-                {
-                    return Err(io::Error::last_os_error().into());
+                let stream = ClientStream(f);
+                // The idle listener can close the pipe after OpenOptions succeeds.
+                match prepare_server(&stream) {
+                    Ok(()) => return Ok(stream),
+                    Err(err)
+                        if matches!(
+                            err.raw_os_error().map(|code| code as u32),
+                            Some(ERROR_BROKEN_PIPE | ERROR_NO_DATA | ERROR_PIPE_NOT_CONNECTED)
+                        ) => {}
+                    Err(err) => return Err(err.into()),
                 }
-                return Ok(ClientStream(f));
             }
             Err(e) if e.kind() == ErrorKind::NotFound => {
                 if !started {
-                    let out = ctx.output(Command::new("schtasks.exe").args([
-                        "/run",
-                        "/tn",
-                        &format!("Codex Rust Glancer {sid}"),
-                    ]))?;
-                    ensure!(
-                        out.status.success(),
-                        "start scheduled host: {}",
-                        String::from_utf8_lossy(&out.stderr)
-                    );
+                    Command::new(std::env::current_exe()?)
+                        .arg("--shared-server")
+                        .stdin(Stdio::null())
+                        .stdout(Stdio::null())
+                        .stderr(Stdio::null())
+                        .creation_flags(DETACHED_PROCESS)
+                        .spawn()
+                        .context("start Rust Glancer host")?;
                     started = true
                 }
             }
@@ -148,8 +151,15 @@ pub fn connect(ctx: &crate::request::Request<'_>) -> Result<ClientStream> {
         if Instant::now() >= deadline {
             bail!("timed out connecting to Rust Glancer host")
         }
-        thread::sleep(Duration::from_millis(50));
+        ctx.pause(Duration::from_millis(50))?;
     }
+}
+fn open_pipe(path: &str) -> io::Result<File> {
+    OpenOptions::new()
+        .read(true)
+        .write(true)
+        .security_qos_flags(SECURITY_ANONYMOUS | SECURITY_SQOS_PRESENT)
+        .open(path)
 }
 pub type ServerStream = ClientStream;
 pub fn prepare_server(stream: &ServerStream) -> io::Result<()> {
@@ -200,7 +210,8 @@ pub fn listen(host: &Arc<Host>) -> Result<()> {
     let sid = identity(&crate::request::Request::new(crate::request::LIMIT, || {
         false
     }))?;
-    let pipe = wide(&name(&sid));
+    let path = name(&sid);
+    let pipe = wide(&path);
     let mut sd = null_mut();
     let ok = unsafe {
         ConvertStringSecurityDescriptorToSecurityDescriptorW(
@@ -219,44 +230,58 @@ pub fn listen(host: &Arc<Host>) -> Result<()> {
         lpSecurityDescriptor: sd.0,
         bInheritHandle: 0,
     };
-    let instance = |first| -> Result<File> {
-        let handle = unsafe {
-            CreateNamedPipeW(
-                pipe.as_ptr(),
-                PIPE_ACCESS_DUPLEX
-                    | if first {
-                        FILE_FLAG_FIRST_PIPE_INSTANCE
-                    } else {
-                        0
-                    },
-                PIPE_TYPE_BYTE | PIPE_REJECT_REMOTE_CLIENTS,
-                PIPE_UNLIMITED_INSTANCES,
-                65536,
-                65536,
-                0,
-                &sa,
-            )
-        };
-        if handle == INVALID_HANDLE_VALUE {
-            return Err(io::Error::last_os_error().into());
+    let mut server = create_pipe(&pipe, Some(&sa), FILE_FLAG_FIRST_PIPE_INSTANCE)?;
+    host.maintain(move || {
+        // Wake ConnectNamedPipe. If another client already took its instance,
+        // that connection wakes the listener instead.
+        let _ = open_pipe(&path);
+    })?;
+    while !host.is_stopping() {
+        wait_for_pipe_client(&server)?;
+        if host.is_stopping() {
+            break;
         }
-        Ok(unsafe { File::from_raw_handle(handle) })
-    };
-    let mut server = instance(true)?;
-    loop {
-        if unsafe { ConnectNamedPipe(server.as_raw_handle(), null_mut()) } == 0 {
-            let err = io::Error::last_os_error();
-            if err.raw_os_error() != Some(ERROR_PIPE_CONNECTED as i32)
-                && err.raw_os_error() != Some(ERROR_NO_DATA as i32)
-            {
-                return Err(err.into());
-            }
-        }
-        let next = instance(false)?;
+        let next = create_pipe(&pipe, Some(&sa), 0)?;
         host.accept(ClientStream(std::mem::replace(&mut server, next)));
     }
+    Ok(())
+}
+fn create_pipe(
+    name: &[u16],
+    security: Option<&SECURITY_ATTRIBUTES>,
+    flags: u32,
+) -> io::Result<File> {
+    let handle = unsafe {
+        CreateNamedPipeW(
+            name.as_ptr(),
+            PIPE_ACCESS_DUPLEX | flags,
+            PIPE_TYPE_BYTE | PIPE_REJECT_REMOTE_CLIENTS,
+            PIPE_UNLIMITED_INSTANCES,
+            PIPE_BUFFER_SIZE,
+            PIPE_BUFFER_SIZE,
+            0,
+            security.map_or(null(), std::ptr::from_ref),
+        )
+    };
+    if handle == INVALID_HANDLE_VALUE {
+        return Err(io::Error::last_os_error());
+    }
+    Ok(unsafe { File::from_raw_handle(handle) })
+}
+fn wait_for_pipe_client(server: &File) -> io::Result<()> {
+    if unsafe { ConnectNamedPipe(server.as_raw_handle(), null_mut()) } == 0 {
+        let err = io::Error::last_os_error();
+        if !matches!(
+            err.raw_os_error().map(|code| code as u32),
+            Some(ERROR_PIPE_CONNECTED | ERROR_NO_DATA)
+        ) {
+            return Err(err);
+        }
+    }
+    Ok(())
 }
 pub struct ProcessGroup(OwnedHandle);
+
 pub fn spawn_engine(cmd: &mut Command) -> Result<(Child, ProcessGroup)> {
     let raw = unsafe { CreateJobObjectW(null(), null()) };
     if raw.is_null() {
@@ -325,5 +350,62 @@ impl ProcessGroup {
         unsafe {
             TerminateJobObject(self.0.as_raw_handle(), 1);
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use std::sync::mpsc;
+
+    use super::*;
+    use crate::ipc::{TimedIo, receive, send};
+    use crate::request::Request;
+
+    #[test]
+    fn round_trips_frames_larger_than_the_pipe() -> Result<()> {
+        let path = format!(r"\\.\pipe\rust-glancer-frame-test-{}", std::process::id());
+        let mut server = ClientStream(create_pipe(
+            &wide(&path),
+            None,
+            FILE_FLAG_FIRST_PIPE_INSTANCE,
+        )?);
+        let mut client = ClientStream(open_pipe(&path)?);
+        prepare_server(&server)?;
+        prepare_server(&client)?;
+        let peer = thread::spawn(move || -> Result<()> {
+            let ctx = Request::new(Duration::from_secs(5), || false);
+            let mut io = TimedIo {
+                stream: &mut server,
+                ctx: &ctx,
+            };
+            let value = receive(&mut io)?;
+            send(&mut io, &value)?;
+            finish_reply(&server, &ctx)
+        });
+        let ctx = Request::new(Duration::from_secs(5), || false);
+        let mut io = TimedIo {
+            stream: &mut client,
+            ctx: &ctx,
+        };
+        let value = serde_json::json!("0123456789".repeat(3 * PIPE_BUFFER_SIZE as usize / 10));
+        send(&mut io, &value)?;
+        assert_eq!(receive(&mut io)?, value);
+        drop(client);
+        peer.join().unwrap()
+    }
+
+    #[test]
+    fn empty_connection_wakes_pipe_listener() -> Result<()> {
+        let path = format!(r"\\.\pipe\rust-glancer-idle-test-{}", std::process::id());
+        let server = create_pipe(&wide(&path), None, FILE_FLAG_FIRST_PIPE_INSTANCE)?;
+        let (finished, result) = mpsc::channel();
+        let listener = thread::spawn(move || finished.send(wait_for_pipe_client(&server)));
+        drop(open_pipe(&path)?);
+        result
+            .recv_timeout(Duration::from_secs(5))
+            .context("empty connection did not wake the pipe listener")??;
+        listener.join().unwrap()?;
+        assert_eq!(open_pipe(&path).unwrap_err().kind(), ErrorKind::NotFound);
+        Ok(())
     }
 }

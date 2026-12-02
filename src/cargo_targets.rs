@@ -1,24 +1,36 @@
 //! Target filters for the offline retry of Cargo metadata.
-use crate::{files::read_bytes, request::Request};
+use std::collections::HashSet;
+use std::path::{Path, PathBuf};
+
 use anyhow::Result;
-use std::{collections::HashSet, path::Path};
+
+use crate::files::read_bytes;
+use crate::request::Request;
 
 pub fn configured(root: &Path, ctx: &Request<'_>) -> Result<Vec<String>> {
+    let mut targets = explicit_targets(&configs(root, ctx)?, ctx);
+    if targets.is_empty() {
+        targets.push("host-tuple".into());
+    }
+    Ok(targets)
+}
+
+pub fn explicit_targets(configs: &[(PathBuf, toml::Table)], ctx: &Request<'_>) -> Vec<String> {
     if let Some(target) = ctx
         .analysis
         .get("CARGO_BUILD_TARGET")
         .and_then(|s| s.to_str())
     {
-        return Ok(vec![target.to_owned()]);
+        return vec![target.to_owned()];
     }
     let mut targets = Vec::new();
-    for config in configs(root, ctx)? {
+    for (_, config) in configs {
         if let Some(value) = config.get("build").and_then(|v| v.get("target")) {
             if let Some(target) = value.as_str() {
                 if targets.is_empty() {
                     targets.push(target.to_owned());
                 }
-                return Ok(targets);
+                return targets;
             }
             if let Some(list) = value.as_array() {
                 targets.extend(list.iter().filter_map(|v| v.as_str().map(str::to_owned)));
@@ -27,13 +39,10 @@ pub fn configured(root: &Path, ctx: &Request<'_>) -> Result<Vec<String>> {
     }
     targets.sort_unstable();
     targets.dedup();
-    if targets.is_empty() {
-        targets.push("host-tuple".into());
-    }
-    Ok(targets)
+    targets
 }
 
-pub fn configs(root: &Path, ctx: &Request<'_>) -> Result<Vec<toml::Table>> {
+pub fn configs(root: &Path, ctx: &Request<'_>) -> Result<Vec<(PathBuf, toml::Table)>> {
     let mut configs = Vec::new();
     let mut seen = HashSet::new();
     // Inspect higher-priority files first. Cargo prefers the extensionless
@@ -75,7 +84,7 @@ pub fn configs(root: &Path, ctx: &Request<'_>) -> Result<Vec<toml::Table>> {
                         .map(|p| base.join(p)),
                 );
             }
-            configs.push(config);
+            configs.push((path, config));
         }
     }
     Ok(configs)

@@ -1,12 +1,10 @@
-//! Linux experiment. Drain a nonblocking kernel queue directly at each cache hit.
+//! Native events invalidate reusable Cargo workspace lookups.
+use std::collections::HashSet;
+use std::path::{Path, PathBuf};
+use std::{fs, io};
+
 use super::{Inputs, TARGET_DIRS};
-use inotify::{Inotify, WatchDescriptor, WatchMask};
-use std::{
-    collections::{HashMap, HashSet},
-    ffi::OsString,
-    fs, io,
-    path::{Path, PathBuf},
-};
+use crate::watch::NativeWatch;
 
 #[derive(Clone, Copy, PartialEq)]
 enum Interest {
@@ -16,48 +14,40 @@ enum Interest {
 }
 
 pub(super) struct Watch {
-    kernel: Inotify,
-    armed: std::time::Instant,
-    target_dirs: HashSet<WatchDescriptor>,
-    // Only these child names can affect the lookup. A nameless event always invalidates.
-    children: HashMap<WatchDescriptor, HashSet<OsString>>,
+    kernel: NativeWatch,
+    names: HashSet<PathBuf>,
+    content: HashSet<PathBuf>,
+    target_dirs: HashSet<PathBuf>,
 }
-
 impl Watch {
     pub(super) fn new(inputs: &Inputs) -> io::Result<Self> {
         let mut watch = Self {
-            kernel: Inotify::init()?,
-            armed: std::time::Instant::now(),
-            target_dirs: HashSet::new(),
-            children: HashMap::new(),
+            kernel: NativeWatch::new().map_err(io::Error::other)?,
+            names: Default::default(),
+            content: Default::default(),
+            target_dirs: Default::default(),
         };
-        let mut directories = HashMap::new();
         for (path, _) in &inputs.files {
-            watch.cover(path, Interest::Content, &mut directories)?;
+            watch.cover(path, Interest::Content)?;
         }
         for start in Inputs::manifest_dirs(&inputs.files) {
             for name in ["src/lib.rs", "src/main.rs", "build.rs"] {
-                watch.cover(&start.join(name), Interest::Name, &mut directories)?;
+                watch.cover(&start.join(name), Interest::Name)?;
             }
             for name in TARGET_DIRS {
                 let dir = start.join(name);
-                watch.cover(&dir, Interest::DirectoryEntries, &mut directories)?;
-                if let Some(id) = directories.get(&dir) {
-                    watch.target_dirs.insert(id.clone());
-                    for entry in fs::read_dir(&dir)? {
+                watch.cover(&dir, Interest::DirectoryEntries)?;
+                if dir.is_dir() {
+                    for entry in fs::read_dir(dir)? {
                         let entry = entry?;
                         let kind = entry.file_type()?;
                         if kind.is_symlink() {
                             return Err(io::Error::other(
-                                "symlinked target requires snapshot validation",
+                                "linked target requires Cargo resolution",
                             ));
                         }
                         if kind.is_dir() {
-                            watch.cover(
-                                &entry.path().join("main.rs"),
-                                Interest::Name,
-                                &mut directories,
-                            )?;
+                            watch.cover(&entry.path().join("main.rs"), Interest::Name)?;
                         }
                     }
                 }
@@ -65,97 +55,63 @@ impl Watch {
         }
         Ok(watch)
     }
-
-    fn cover(
-        &mut self,
-        file: &Path,
-        interest: Interest,
-        directories: &mut HashMap<PathBuf, WatchDescriptor>,
-    ) -> io::Result<()> {
-        if !file.is_absolute() {
-            return Err(io::Error::other("relative watcher path"));
+    fn cover(&mut self, file: &Path, interest: Interest) -> io::Result<()> {
+        if interest == Interest::Content {
+            self.content.insert(file.into());
         }
-        // Arm each parent before examining its child. If a component is missing,
-        // its creation or replacement will invalidate this entry.
-        let mut parent = None;
         let ancestors: Vec<_> = file.ancestors().collect();
         for path in ancestors.into_iter().rev() {
-            if let Some(id) = parent {
-                self.children.entry(id).or_default().insert(
-                    path.file_name()
-                        .ok_or_else(|| io::Error::other("unsupported path component"))?
-                        .into(),
-                );
+            if path.parent().is_some() {
+                self.names.insert(path.into());
             }
-            if let Some(id) = directories.get(path) {
-                parent = Some(id.clone());
-                continue;
-            }
-            let metadata = match fs::symlink_metadata(path) {
+            let meta = match fs::symlink_metadata(path) {
                 Ok(m) => m,
-                Err(e) if e.kind() == io::ErrorKind::NotFound => return Ok(()),
+                Err(e) if e.kind() == io::ErrorKind::NotFound => break,
                 Err(e) => return Err(e),
             };
-            let mask = WatchMask::DONT_FOLLOW
-                | WatchMask::ATTRIB
-                | WatchMask::MOVE_SELF
-                | WatchMask::DELETE_SELF;
-            if path == file && metadata.is_file() {
-                if interest == Interest::Content {
-                    // Watch the inode too, including writes through another hard link.
-                    self.kernel.watches().add(path, mask | WatchMask::MODIFY)?;
+            if meta.is_dir() {
+                self.kernel.arm(path, false).map_err(io::Error::other)?;
+                if path == file && interest == Interest::DirectoryEntries {
+                    self.target_dirs.insert(path.into());
                 }
-                return Ok(());
+            } else if path == file && meta.is_file() {
+                if cfg!(target_os = "linux") && interest == Interest::Content {
+                    self.kernel.arm(path, false).map_err(io::Error::other)?;
+                }
+            } else {
+                return Err(io::Error::other("unsupported workspace watch path"));
             }
-            if !metadata.is_dir() || (path == file && interest != Interest::DirectoryEntries) {
-                return Err(io::Error::other("unsupported file type for watcher"));
-            }
-            let id = self.kernel.watches().add(
-                path,
-                mask | WatchMask::ONLYDIR
-                    | WatchMask::CREATE
-                    | WatchMask::DELETE
-                    | WatchMask::MOVED_FROM
-                    | WatchMask::MOVED_TO,
-            )?;
-            directories.insert(path.into(), id.clone());
-            parent = Some(id);
         }
         Ok(())
     }
-
-    pub(super) fn clean(&mut self) -> bool {
-        // mmap and remote writes can be invisible to inotify.
-        if self.armed.elapsed() >= std::time::Duration::from_secs(30) {
-            return false;
-        }
-        let mut buf = [0; 4096];
-        // Bound lock hold time even with an unrelated event storm.
-        for _ in 0..8 {
-            match self.kernel.read_events(&mut buf) {
-                Ok(mut events) => {
-                    if events.any(|event| match (event.name, self.children.get(&event.wd)) {
-                        (Some(name), Some(children)) => {
-                            self.target_dirs.contains(&event.wd) || children.contains(name)
-                        }
-                        _ => true, // watched inode, invalidated watch, or queue overflow
-                    }) {
-                        return false;
-                    }
-                }
-                Err(e) => return e.kind() == io::ErrorKind::WouldBlock,
-            }
-        }
-        false
+    pub(super) fn clean(&self) -> bool {
+        let events = self.kernel.take();
+        !events.rescan
+            && !events.paths.iter().any(|(p, structural)| {
+                self.content.contains(p)
+                    || *structural
+                        && (self.names.contains(p)
+                            || p.parent().is_some_and(|dir| self.target_dirs.contains(dir)))
+            })
     }
 }
-
-#[cfg(test)]
+#[cfg(all(test, target_os = "linux"))]
 mod tests {
+    use std::thread;
+    use std::time::{Duration, Instant};
+
     use super::*;
 
+    fn wait_until_dirty(watch: &Watch) {
+        let deadline = Instant::now() + Duration::from_secs(5);
+        while watch.clean() {
+            assert!(Instant::now() < deadline, "workspace watch stayed clean");
+            thread::sleep(Duration::from_millis(5));
+        }
+    }
+
     #[test]
-    fn immediate_events_and_symlink_fallback() -> io::Result<()> {
+    fn native_events_and_symlink_cache_exclusion() -> io::Result<()> {
         use std::os::unix::fs::symlink;
         let dir = std::env::temp_dir().join(format!("glancer-watch-{}", std::process::id()));
         fs::create_dir(&dir)?;
@@ -172,18 +128,18 @@ mod tests {
                 targets: Vec::new(),
             };
             let arm = || Watch::new(&inputs);
-            let mut watch = arm()?;
+            let watch = arm()?;
             fs::write(dir.join("unrelated"), "")?;
             assert!(watch.clean());
             fs::write(&hard_link, "[workspace]\n")?;
-            assert!(!watch.clean());
-            let mut watch = arm()?;
+            wait_until_dirty(&watch);
+            let watch = arm()?;
             fs::create_dir(dir.join(".cargo"))?;
             fs::write(dir.join(".cargo/config.toml"), "")?;
-            assert!(!watch.clean());
-            let mut watch = arm()?;
+            wait_until_dirty(&watch);
+            let watch = arm()?;
             fs::rename(dir.join(".cargo"), dir.join("moved"))?;
-            assert!(!watch.clean());
+            wait_until_dirty(&watch);
             symlink(dir.join("moved"), dir.join(".cargo"))?;
             assert!(arm().is_err());
             Ok(())
@@ -195,11 +151,11 @@ mod tests {
     #[test]
     #[ignore = "run in release mode with GLANCER_BENCH_WORKSPACE set"]
     fn compare_validation_cost() -> io::Result<()> {
-        use std::{hint::black_box, time::Instant};
+        use std::hint::black_box;
         let root = fs::canonicalize(std::env::var_os("GLANCER_BENCH_WORKSPACE").unwrap())?;
         for start in [root.clone(), root.join("crates/ide")] {
             let inputs = Inputs::capture(&start)?;
-            let mut watch = Watch::new(&inputs)?;
+            let watch = Watch::new(&inputs)?;
             let mut snapshot_ns = Vec::new();
             let mut watch_ns = Vec::new();
             for i in 0..2000 {

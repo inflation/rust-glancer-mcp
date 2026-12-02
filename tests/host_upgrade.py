@@ -7,9 +7,8 @@ import socket
 import subprocess
 import sys
 import tempfile
-import time
 
-from workspace_lookup import client
+from bridge_test_support import client, wait_for_socket
 
 
 def run(tmp, binary):
@@ -30,10 +29,7 @@ def run(tmp, binary):
             shutil.copy2(binary, replacement)
             replacement.replace(installed)
             new = subprocess.Popen([installed, "--shared-server"], env=env)
-            for _ in range(500):
-                if any(p != address for p in tmp.glob("*/host.sock")):
-                    break
-                time.sleep(0.01)
+            wait_for_socket(tmp, excluding=address)
             assert new.poll() is None
             assert "structuredContent" in call(args)
             # Wake the old listener so the test needn't wait for its idle timer.

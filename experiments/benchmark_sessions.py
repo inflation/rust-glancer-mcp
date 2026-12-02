@@ -13,7 +13,7 @@ import tempfile
 import time
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[1] / "tests"))
-from workspace_lookup import client
+from bridge_test_support import client
 
 
 def percentiles(values):

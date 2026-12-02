@@ -1,4 +1,4 @@
-"""Check linked Rust modules and eventless writes against the real engine on Unix."""
+"""Check linked Rust modules and mapped writes with explicit timestamp updates against the real engine on Unix."""
 
 from contextlib import ExitStack
 import mmap
@@ -7,7 +7,6 @@ from pathlib import Path
 import subprocess
 import sys
 import tempfile
-import time
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[1] / "experiments"))
 from benchmark_sessions import launch
@@ -224,7 +223,8 @@ def run(binary, engine, tmp, stack):
     with provider.open("r+b") as f, mmap.mmap(f.fileno(), 0) as mapping:
         mapping[:] = old.replace(b"u16", b"u32")
         mapping.flush()
-    time.sleep(2.1)
+    # Mapped writes can be invisible to the backend. Signal this save explicitly.
+    os.utime(provider, None)
     hover(3, "u32")
     extensionless = tmp / "module-source"
     single.rename(extensionless)

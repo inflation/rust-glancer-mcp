@@ -29,9 +29,9 @@ try {
     $bridge = "$tmp/target/$target/release/rust-glancer-mcp.exe"
     & $bridge --help | Out-Null
     if ($LASTEXITCODE -ne 0) { throw 'Invalid bridge executable' }
-    $user = [Security.Principal.WindowsIdentity]::GetCurrent()
-    $task = "Codex Rust Glancer $($user.User.Value)"
-    $releaseKey = (Get-FileHash $bridge).Hash + "-" + (Get-FileHash $builtEngine).Hash
+    $bridgeHash = (Get-FileHash $bridge).Hash
+    $engineHash = (Get-FileHash $builtEngine).Hash
+    $releaseKey = $bridgeHash + "-" + $engineHash
     $release = Join-Path $dest ("versions/" + $releaseKey)
     $previousPointer = Join-Path $dest 'previous-release.path'
     $createdRelease = $false
@@ -55,16 +55,35 @@ try {
         } finally { if ([IO.File]::Exists($stage)) { [IO.File]::Delete($stage) } }
     }
     $published = $false
-    $stopped = $false
     try {
         $active = Join-Path $release 'rust-glancer-mcp.exe'
+        $leasePath = Join-Path $release '.lease'
         if (![IO.Directory]::Exists($release)) {
-            New-Item -Type Directory -Force $release | Out-Null
-            $createdRelease = $true
-            Copy-Item -LiteralPath $bridge -Destination $active
-            Copy-Item -LiteralPath $builtEngine -Destination $release
-            [IO.File]::WriteAllText((Join-Path $release '.lease'), '')
+            $versions = [IO.Directory]::CreateDirectory((Split-Path -Parent $release))
+            $stage = Join-Path $versions.FullName ([guid]::NewGuid().ToString('N'))
+            [IO.Directory]::CreateDirectory($stage) | Out-Null
+            try {
+                [IO.File]::Copy($bridge, (Join-Path $stage 'rust-glancer-mcp.exe'))
+                [IO.File]::Copy($builtEngine, (Join-Path $stage 'rust-glancer.exe'))
+                [IO.File]::WriteAllText((Join-Path $stage '.lease'), '')
+                [IO.Directory]::Move($stage, $release)
+                $createdRelease = $true
+            } finally {
+                if ([IO.Directory]::Exists($stage)) { [IO.Directory]::Delete($stage, $true) }
+            }
+        } else {
+            # An interrupted installation from an older installer can leave a
+            # partial release. Replace only missing or mismatched artifacts.
+            $releaseEngine = Join-Path $release 'rust-glancer.exe'
+            if (![IO.File]::Exists($active) -or (Get-FileHash -LiteralPath $active).Hash -ne $bridgeHash) {
+                Publish-File $bridge $active
+            }
+            if (![IO.File]::Exists($releaseEngine) -or (Get-FileHash -LiteralPath $releaseEngine).Hash -ne $engineHash) {
+                Publish-File $builtEngine $releaseEngine
+            }
+            if (![IO.File]::Exists($leasePath)) { [IO.File]::WriteAllText($leasePath, '') }
         }
+        $wasActive = $null
         if ([IO.File]::Exists($pointer)) {
             $wasActive = [IO.File]::ReadAllText($pointer)
             if ($wasActive -ne $active) {
@@ -75,21 +94,13 @@ try {
         [IO.File]::WriteAllText("$tmp/location", $pointer, $encoding)
         [IO.File]::WriteAllText("$tmp/active", $active, $encoding)
 
-        $prior = Get-ScheduledTask -TaskName $task -ErrorAction SilentlyContinue
-        $action = New-ScheduledTaskAction -Execute (Join-Path $dest 'rust-glancer-mcp.exe') -Argument '--shared-server'
-        $settings = New-ScheduledTaskSettingsSet -ExecutionTimeLimit ([TimeSpan]::Zero) -AllowStartIfOnBatteries -DontStopIfGoingOnBatteries
-        $principal = New-ScheduledTaskPrincipal -UserId $user.User.Value -LogonType Interactive -RunLevel Limited
-        if ($prior) {
-            $stopped = $prior.State -eq 'Running'
-            $settings.Enabled = $prior.Settings.Enabled
-        }
-        # Migrate legacy executables once. Later upgrades leave running launchers in place.
+        # Replace launchers that would keep the host in the client's job.
+        # After this migration, later upgrades can switch only the pointer.
         foreach ($dir in (@($bin, $dest) | Select-Object -Unique)) {
-            $location = Join-Path $dir 'rust-glancer-mcp-launcher.location'
+            $location = Join-Path $dir 'rust-glancer-mcp-launcher-v2.location'
             $configured = [IO.File]::Exists($location)
-            $entries = @()
-            if ($dir -eq $bin) { $entries += 'rust-glancer-query.exe','rust-glancer-mcp.exe' }
-            if ($dir -eq $dest) { $entries += 'rust-glancer-mcp.exe' }
+            $entries = @('rust-glancer-mcp.exe')
+            if ($dir -eq $bin) { $entries += 'rust-glancer-query.exe' }
             foreach ($entry in ($entries | Select-Object -Unique)) {
                 $path = Join-Path $dir $entry
                 if (!$configured -or ![IO.File]::Exists($path)) { Publish-File $bridge $path }
@@ -102,9 +113,7 @@ try {
         if (![IO.File]::Exists($engine) -or (Get-FileHash $engine).Hash -ne (Get-FileHash "$release/rust-glancer.exe").Hash) {
             Publish-File "$release/rust-glancer.exe" $engine
         }
-        Publish-File "$tmp/active" $pointer
-        if ($stopped) { Stop-ScheduledTask -InputObject $prior }
-        Register-ScheduledTask -TaskName $task -Action $action -Settings $settings -Principal $principal -Force | Out-Null
+        if ($wasActive -ne $active) { Publish-File "$tmp/active" $pointer }
         $published = $true
     } catch {
         for ($i=$changes.Count-1; $i -ge 0; $i--) {
@@ -112,7 +121,6 @@ try {
             if ($change.Backup) { [IO.File]::Replace($change.Backup, $change.Path, [System.Management.Automation.Language.NullString]::Value) }
             else { [IO.File]::Delete($change.Path) }
         }
-        if ($stopped) { Start-ScheduledTask -TaskName $task }
         if ($createdRelease) { Remove-Item -LiteralPath $release -Recurse -Force -ErrorAction SilentlyContinue }
         throw
     } finally {

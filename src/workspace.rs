@@ -1,15 +1,13 @@
 //! Reuse Cargo's answer within a long-lived client. A short-lived query client
 //! resolves once; it neither writes a cache file nor changes the host protocol.
 use crate::cargo_project::cargo;
-#[cfg(all(target_os = "linux", feature = "workspace-watch"))]
 mod watch;
+use std::collections::VecDeque;
+use std::path::{Path, PathBuf};
+use std::sync::{Mutex, OnceLock};
+use std::{env, fs, io};
+
 use anyhow::{Context, Result};
-use std::{
-    collections::VecDeque,
-    env, fs, io,
-    path::{Path, PathBuf},
-    sync::{Mutex, OnceLock},
-};
 
 #[derive(PartialEq)]
 struct Inputs {
@@ -195,9 +193,7 @@ impl Inputs {
 struct Entry {
     start: PathBuf,
     root: PathBuf,
-    inputs: Inputs,
-    #[cfg(all(target_os = "linux", feature = "workspace-watch"))]
-    watch: Option<watch::Watch>,
+    watch: watch::Watch,
 }
 
 #[derive(Default)]
@@ -205,36 +201,25 @@ struct Resolver(Mutex<VecDeque<Entry>>);
 
 impl Resolver {
     fn resolve(&self, start: &Path, locate: impl FnOnce() -> Result<PathBuf>) -> Result<PathBuf> {
-        #[cfg(all(target_os = "linux", feature = "workspace-watch"))]
         {
             let mut entries = self.0.lock().unwrap();
-            if let Some(index) = entries.iter().position(|e| e.start == start)
-                && let Some(watch) = &mut entries[index].watch
-            {
-                if watch.clean() {
+            if let Some(index) = entries.iter().position(|e| e.start == start) {
+                if entries[index].watch.clean() {
                     return Ok(entries[index].root.clone());
                 }
                 entries.remove(index);
             }
         }
         let inputs = Inputs::capture(start).ok();
-        if let Some(inputs) = &inputs {
-            let entries = self.0.lock().unwrap();
-            if let Some(hit) = entries
-                .iter()
-                .find(|entry| entry.start == start && entry.inputs == *inputs)
-            {
-                return Ok(hit.root.clone());
-            }
-        }
         // Cargo runs without a shared lock, so independent clients can resolve concurrently.
         let root = locate()?;
         if let Some(inputs) = inputs
             && inputs.explicit(start, &root) == Some(true)
         {
             // Arm before the final snapshot so edits during registration cannot be lost.
-            #[cfg(all(target_os = "linux", feature = "workspace-watch"))]
-            let watch = watch::Watch::new(&inputs).ok();
+            let Ok(watch) = watch::Watch::new(&inputs) else {
+                return Ok(root);
+            };
             if Inputs::capture(start).ok().as_ref() != Some(&inputs) {
                 return Ok(root);
             }
@@ -243,8 +228,6 @@ impl Resolver {
             entries.push_front(Entry {
                 start: start.into(),
                 root: root.clone(),
-                inputs,
-                #[cfg(all(target_os = "linux", feature = "workspace-watch"))]
                 watch,
             });
             entries.truncate(32);

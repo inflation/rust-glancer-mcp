@@ -1,22 +1,19 @@
-use crate::host::Host;
+use std::fs::{self, DirBuilder, File};
+use std::hash::{DefaultHasher, Hash, Hasher};
+use std::io::{self, ErrorKind, Write};
+use std::os::unix::fs::{DirBuilderExt, MetadataExt};
+use std::os::unix::io::AsRawFd;
+use std::os::unix::net::{UnixListener, UnixStream};
+use std::os::unix::process::CommandExt;
+use std::path::PathBuf;
+use std::process::{Child, Command, Stdio};
+use std::sync::{Arc, OnceLock};
+use std::time::{Duration, Instant};
+use std::{env, thread};
+
 use anyhow::{Result, bail, ensure};
-use std::{
-    env,
-    fs::{self, DirBuilder, File},
-    hash::{DefaultHasher, Hash, Hasher},
-    io::{self, ErrorKind},
-    os::unix::{
-        fs::{DirBuilderExt, MetadataExt},
-        io::AsRawFd,
-        net::{UnixListener, UnixStream},
-        process::CommandExt,
-    },
-    path::PathBuf,
-    process::{Child, Command, Stdio},
-    sync::{Arc, OnceLock},
-    thread,
-    time::{Duration, Instant},
-};
+
+use crate::host::Host;
 
 // On Linux current_exe() acquires a " (deleted)" suffix after an atomic upgrade.
 // Capture the installed path while the persistent MCP client is starting.
@@ -208,6 +205,9 @@ pub fn listen(host: &Arc<Host>) -> Result<()> {
         signal_hook::low_level::pipe::register(sig, signal_writer.try_clone()?)?;
     }
     let listener = UnixListener::bind(&addr)?;
+    host.maintain(move || {
+        let _ = (&signal_writer).write_all(&[1]);
+    })?;
     let mut fds = [listener.as_raw_fd(), wake.as_raw_fd()].map(|fd| libc::pollfd {
         fd,
         events: libc::POLLIN,

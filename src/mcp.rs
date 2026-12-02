@@ -1,6 +1,9 @@
-use crate::{catalog, host};
-use rmcp::{ErrorData, RoleServer, ServerHandler, ServiceExt, model::*, service::RequestContext};
+use rmcp::model::*;
+use rmcp::service::RequestContext;
+use rmcp::{ErrorData, RoleServer, ServerHandler, ServiceExt};
 use serde_json::{Value, json};
+
+use crate::{catalog, host};
 
 struct Bridge;
 impl ServerHandler for Bridge {

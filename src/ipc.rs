@@ -1,8 +1,11 @@
 //! Length-prefixed private host transport and deadline-aware I/O.
-use crate::{platform, request::Request};
+use std::io::{self, Read, Write};
+
 use anyhow::{Result, ensure};
 use serde_json::Value;
-use std::io::{self, Read, Write};
+
+use crate::platform;
+use crate::request::Request;
 pub const MAX_FRAME: usize = 128 * 1024 * 1024;
 
 // At 64 admitted workers this caps concurrent incoming frame storage at 128 MiB.

@@ -1,11 +1,11 @@
 //! Cargo subprocesses use the requesting client's toolchain and deadline.
-use crate::request::{Request, timed};
+use std::path::{Path, PathBuf};
+use std::process::Command;
+
 use anyhow::{Context, Result, ensure};
 use serde_json::Value;
-use std::{
-    path::{Path, PathBuf},
-    process::Command,
-};
+
+use crate::request::{Request, timed};
 
 pub fn cargo(ctx: &Request<'_>, root: &Path, args: &[&str]) -> Result<String> {
     let out = timed(&ctx.cargo, || {

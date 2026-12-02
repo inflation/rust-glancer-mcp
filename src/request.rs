@@ -1,12 +1,11 @@
 //! One budget for the entire query, including retries and both sides of IPC.
+use std::cell::Cell;
+use std::process::{Command, Output, Stdio};
+use std::sync::mpsc::{self, Receiver, RecvTimeoutError};
+use std::thread;
+use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
+
 use anyhow::{Result, bail};
-use std::{
-    cell::Cell,
-    process::{Command, Output, Stdio},
-    sync::mpsc::{self, Receiver, RecvTimeoutError},
-    thread,
-    time::{Duration, Instant, SystemTime, UNIX_EPOCH},
-};
 
 pub const LIMIT: Duration = Duration::from_secs(90);
 const POLL: Duration = Duration::from_millis(25);

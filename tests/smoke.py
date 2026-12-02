@@ -35,8 +35,11 @@ def children(pid):
     }
 
 
-def smoke(tmp):
-    shutil.copytree(Path(__file__).with_name("fixture"), tmp / "fixture")
+def smoke(tmp, host_log):
+    shutil.copytree(
+        Path(__file__).with_name("fixture"), tmp / "fixture",
+        ignore=shutil.ignore_patterns("target"),
+    )
     root = tmp / "fixture/project"
     source = root / "src/lib.rs"
     source.write_text(
@@ -81,16 +84,11 @@ pub fn typed(x: Target) -> Target { x }
                 "--" + key,
                 json.dumps(value) if isinstance(value, dict) else str(value),
             ]
-        return json.loads(
-            subprocess.run(
-                command,
-                env=env,
-                timeout=180,
-                capture_output=True,
-                text=True,
-                check=True,
-            ).stdout
+        result = subprocess.run(
+            command, env=env, timeout=180, capture_output=True,
+            encoding="utf-8", check=True,
         )
+        return json.loads(result.stdout)
 
     def doc(op, **args):
         return query(op, file="src/lib.rs", **args)["result"]
@@ -106,13 +104,13 @@ pub fn typed(x: Target) -> Target { x }
 
     # Start a foreground host so this test can clean up only the instance it owns.
     host_binary = binary
-    location = binary.with_name("rust-glancer-mcp-launcher.location")
+    location = binary.with_name("rust-glancer-mcp-launcher-v2.location")
+    if not location.is_file():
+        location = binary.with_name("rust-glancer-mcp-launcher.location")
     if os.name == "nt" and location.is_file():
         pointer = Path(location.read_text(encoding="utf-8").strip())
         host_binary = Path(pointer.read_text(encoding="utf-8").strip())
-    host = subprocess.Popen(
-        [host_binary, "--shared-server"], env=env, stderr=subprocess.DEVNULL
-    )
+    host = subprocess.Popen([host_binary, "--shared-server"], env=env, stderr=host_log)
     mcp = subprocess.Popen(
         [mcp_exe] if mcp_exe.exists() else [binary, "mcp"],
         stdin=subprocess.PIPE,
@@ -228,8 +226,8 @@ pub fn typed(x: Target) -> Target { x }
         assert "u32" in str(doc("hover", **pos("provider::saved_value", 11)))
         provider.write_text("pub fn saved_value() -> bool { true }\n")
         assert "bool" in str(doc("hover", **pos("provider::saved_value", 11)))
-        if os.name == "posix":
-            # Add a hard link outside the watched trees after the engine starts.
+        if sys.platform.startswith("linux"):
+            # The Linux watcher also registers file inodes outside their parent watch.
             alias = tmp / "provider-alias.rs"
             os.link(provider, alias)
             assert "bool" in str(doc("hover", **pos("provider::saved_value", 11)))
@@ -321,5 +319,12 @@ pub fn typed(x: Target) -> Target { x }
         host.wait(timeout=15)
 
 
-with tempfile.TemporaryDirectory() as directory:
-    smoke(Path(directory))
+with tempfile.TemporaryDirectory() as directory, tempfile.TemporaryFile() as host_log:
+    try:
+        smoke(Path(directory), host_log)
+    except Exception as error:
+        if isinstance(error, subprocess.CalledProcessError) and error.stderr:
+            print(error.stderr.strip(), file=sys.stderr)
+        host_log.seek(0)
+        sys.stderr.write(host_log.read().decode("utf-8", errors="replace"))
+        raise

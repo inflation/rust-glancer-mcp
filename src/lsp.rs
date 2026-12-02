@@ -1,25 +1,21 @@
-use crate::cargo_project::{cache_roots, metadata};
-use crate::{
-    catalog,
-    files::read_text,
-    host::Live,
-    platform,
-    request::{Request, timed},
-    sources::{Changes, Sources},
-};
+use std::collections::{BTreeMap, VecDeque};
+use std::io::{BufRead, BufReader, Read, Write};
+use std::path::{Path, PathBuf};
+use std::process::{Child, Command, Stdio};
+use std::sync::{Arc, mpsc};
+use std::time::{Duration, Instant};
+use std::{env, thread};
+
 use anyhow::{Context, Result, anyhow, bail, ensure};
 use serde_json::{Value, json};
-use std::{
-    collections::{BTreeMap, VecDeque},
-    env,
-    io::{BufRead, BufReader, Write},
-    path::{Path, PathBuf},
-    process::{Child, Command, Stdio},
-    sync::{Arc, mpsc},
-    thread,
-    time::{Duration, Instant},
-};
 use url::Url;
+
+use crate::cargo_project::{cache_roots, metadata};
+use crate::files::read_text;
+use crate::host::Live;
+use crate::request::{Request, timed};
+use crate::sources::{Changes, Sources};
+use crate::{catalog, platform};
 
 fn file_uri(path: &Path) -> Result<String> {
     Url::from_file_path(path)
@@ -52,10 +48,17 @@ pub fn normalize(args: &mut Value, ctx: &Request<'_>) -> Result<()> {
     Ok(())
 }
 fn read_message(input: &mut impl BufRead) -> Result<Value> {
+    const MAX_HEADER_BYTES: u64 = 8192;
+    let mut headers = input.by_ref().take(MAX_HEADER_BYTES);
     let mut length = None;
     loop {
+        ensure!(
+            headers.limit() > 0,
+            "LSP headers exceed {MAX_HEADER_BYTES} bytes"
+        );
         let mut line = String::new();
-        ensure!(input.read_line(&mut line)? > 0, "LSP closed its output");
+        ensure!(headers.read_line(&mut line)? > 0, "LSP closed its output");
+        ensure!(line.ends_with('\n'), "incomplete or oversized LSP header");
         if line.trim_end().is_empty() {
             break;
         }
@@ -711,6 +714,27 @@ impl Engine {
                 }
             }
             timed(&ctx.retry_wait, || ctx.pause(Duration::from_secs(1)))?
+        }
+    }
+}
+
+#[cfg(test)]
+mod framing_tests {
+    use super::read_message;
+
+    #[test]
+    fn limits_the_entire_header_without_consuming_the_next_frame() {
+        let frame = b"Content-Length: 2\r\n\r\n{}";
+        let bytes = frame.repeat(2);
+        let mut stream = bytes.as_slice();
+        for _ in 0..2 {
+            assert_eq!(read_message(&mut stream).unwrap(), serde_json::json!({}));
+        }
+        assert!(stream.is_empty());
+        for bytes in [vec![b'x'; 16384], b"x: y\r\n".repeat(3000)] {
+            let mut stream = bytes.as_slice();
+            assert!(read_message(&mut stream).is_err());
+            assert_eq!(bytes.len() - stream.len(), 8192);
         }
     }
 }

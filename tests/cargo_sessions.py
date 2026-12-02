@@ -7,9 +7,8 @@ import shutil
 import subprocess
 import sys
 import tempfile
-import time
 
-from workspace_lookup import client
+from bridge_test_support import client, wait_for_socket
 
 
 def run(binary, tmp, stack):
@@ -41,10 +40,7 @@ def run(binary, tmp, stack):
         host.wait(timeout=10)
 
     stack.callback(stop)
-    for _ in range(500):
-        if any(tmp.glob("*/host.sock")):
-            break
-        time.sleep(0.01)
+    wait_for_socket(tmp)
 
     def connect(**settings):
         call = stack.enter_context(client(binary, dict(env, **settings)))

@@ -1,73 +1,15 @@
 """Unix integration test for Cargo resolution in a persistent MCP client."""
 
-import contextlib
-import json
 import os
 from pathlib import Path
-from concurrent.futures import ThreadPoolExecutor, TimeoutError as FutureTimeout
 import shlex
 import shutil
 import subprocess
 import sys
 import tempfile
-import time
 
 
-@contextlib.contextmanager
-def client(binary, env):
-    proc = subprocess.Popen(
-        [binary, "mcp"],
-        env=env,
-        stdin=subprocess.PIPE,
-        stdout=subprocess.PIPE,
-        text=True,
-        encoding="utf-8",
-    )
-
-    worker = ThreadPoolExecutor(max_workers=1)
-
-    def exchange(method, params):
-        proc.stdin.write(
-            json.dumps(dict(jsonrpc="2.0", id=1, method=method, params=params)) + "\n"
-        )
-        proc.stdin.flush()
-        line = proc.stdout.readline()
-        if not line:
-            raise RuntimeError(f"MCP closed stdout during {method}")
-        return json.loads(line)["result"]
-
-    def rpc(method, params):
-        try:
-            return worker.submit(exchange, method, params).result(timeout=100)
-        except FutureTimeout as exc:
-            proc.kill()
-            raise TimeoutError(f"MCP {method} timed out") from exc
-
-    try:
-        rpc(
-            "initialize",
-            {
-                "protocolVersion": "2025-06-18",
-                "capabilities": {},
-                "clientInfo": {"name": "lookup-test", "version": "1"},
-            },
-        )
-        proc.stdin.write('{"jsonrpc":"2.0","method":"notifications/initialized"}\n')
-        proc.stdin.flush()
-        yield lambda args: rpc(
-            "tools/call", {"name": "inspect_rust", "arguments": args}
-        )
-    finally:
-        worker.shutdown(wait=True)
-        try:
-            proc.stdin.close()
-        except BrokenPipeError:
-            pass
-        try:
-            proc.wait(timeout=10)
-        except subprocess.TimeoutExpired:
-            proc.kill()
-            proc.wait()
+from bridge_test_support import client, wait_for_socket
 
 
 def run(binary, tmp):
@@ -105,10 +47,7 @@ def run(binary, tmp):
     )
     host = subprocess.Popen([binary, "--shared-server"], env=env)
     try:
-        for _ in range(500):
-            if any(tmp.glob("*/host.sock")):
-                break
-            time.sleep(0.01)
+        wait_for_socket(tmp)
         with client(
             binary, dict(env, PATH=str(tmp) + os.pathsep + env["PATH"])
         ) as call:

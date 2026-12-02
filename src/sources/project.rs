@@ -1,11 +1,13 @@
 //! Capture Cargo package ownership, target paths and graph inputs for one engine generation.
-use super::{Configuration, Sources};
-use crate::{cargo_project::metadata, files::read_bytes, request::Request};
+use std::collections::{BTreeMap, BTreeSet};
+use std::path::{Path, PathBuf};
+
 use anyhow::Result;
-use std::{
-    collections::{BTreeMap, BTreeSet},
-    path::{Path, PathBuf},
-};
+
+use super::{Configuration, Sources};
+use crate::cargo_project::metadata;
+use crate::files::read_bytes;
+use crate::request::Request;
 
 impl Sources {
     pub(super) fn project(root: &Path, ctx: &Request<'_>) -> Option<serde_json::Value> {
@@ -72,7 +74,6 @@ impl Sources {
             member_patterns: patterns("members"),
             excluded_patterns: patterns("exclude"),
             graph_files: BTreeSet::from([root.join("Cargo.toml"), root.join("Cargo.lock")]),
-            configuration: Configuration::load(root, ctx)?,
             incomplete: project.is_none(),
             retry_locked: (root.join("Cargo.lock").is_file()
                 && project.is_some_and(|p| p["resolve"].is_null()))
@@ -166,6 +167,16 @@ impl Sources {
                                 .or_default()
                                 .extend(features.clone());
                         }
+                        let host = target["kind"].as_array().is_some_and(|kinds| {
+                            kinds
+                                .iter()
+                                .any(|kind| kind == "custom-build" || kind == "proc-macro")
+                        });
+                        if host {
+                            this.host_targets.insert(actual.clone());
+                        } else {
+                            this.target_targets.insert(actual.clone());
+                        }
                         this.extra_sources.insert(actual);
                     }
                 }
@@ -186,7 +197,11 @@ impl Sources {
             this.graph_files
                 .extend([dir.join("config"), dir.join("config.toml")]);
         }
-        this.snapshot = this.scan(ctx)?;
+        // Bracket cfg evaluation with this input snapshot and the final graph
+        // check in Sources::new, including nested Cargo configuration includes.
+        let snapshot = this.scan_files(ctx)?;
+        this.configuration = Configuration::load(root, ctx, !this.host_targets.is_empty())?;
+        this.snapshot = this.scan_modules(snapshot, ctx)?;
         Ok(this)
     }
 

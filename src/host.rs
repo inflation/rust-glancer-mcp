@@ -1,24 +1,22 @@
-use crate::ipc::{MAX_FRAME, TimedIo, receive, send, send_reply, write_frame};
-use crate::{
-    lsp::{self, Engine},
-    platform,
-    request::{LIMIT, Request},
-};
+use std::collections::HashMap;
+use std::io::Write;
+use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
+use std::sync::{Arc, Mutex, TryLockError};
+use std::thread;
+use std::time::{Duration, Instant};
+
 use anyhow::{Context, Result, bail, ensure};
 use serde_json::{Value, json};
-use std::{
-    collections::HashMap,
-    io::Write,
-    path::{Path, PathBuf},
-    sync::{
-        Arc, Mutex, TryLockError,
-        atomic::{AtomicBool, AtomicUsize, Ordering},
-    },
-    thread,
-    time::{Duration, Instant},
-};
+
+use crate::ipc::{MAX_FRAME, TimedIo, receive, send, send_reply, write_frame};
+use crate::lsp::{self, Engine};
+use crate::platform;
+use crate::request::{LIMIT, Request};
 
 const MAX_WORKERS: usize = 64;
+const REAP_INTERVAL: Duration = Duration::from_secs(60);
+const HOST_IDLE_TIMEOUT: Duration = Duration::from_secs(60);
 
 pub fn wrap_result(value: Value) -> Value {
     let mut reply = Value::Object(Default::default());
@@ -133,9 +131,36 @@ impl Drop for Waiting<'_> {
         self.0.fetch_sub(1, Ordering::Relaxed);
     }
 }
+struct Activity {
+    workers: usize,
+    idle_since: Instant,
+}
+impl Default for Activity {
+    fn default() -> Self {
+        Self {
+            workers: 0,
+            idle_since: Instant::now(),
+        }
+    }
+}
+struct Worker(Arc<Host>);
+impl Worker {
+    fn serve(self, stream: platform::ServerStream, deadline: Instant) {
+        let _ = self.0.serve(stream, deadline);
+    }
+}
+impl Drop for Worker {
+    fn drop(&mut self) {
+        let mut activity = self.0.activity.lock().unwrap();
+        activity.workers -= 1;
+        if activity.workers == 0 {
+            activity.idle_since = Instant::now();
+        }
+    }
+}
 #[derive(Default)]
 pub struct Host {
-    workers: AtomicUsize,
+    activity: Mutex<Activity>,
     rejecting: AtomicBool,
     stopping: AtomicBool,
     sessions: Mutex<HashMap<(PathBuf, crate::request::AnalysisEnv), Arc<Slot>>>,
@@ -232,9 +257,13 @@ impl Host {
     }
 
     pub fn accept(self: &Arc<Self>, mut stream: platform::ServerStream) {
-        // accept() runs on a single listener; workers release their slots on exit.
-        if self.workers.fetch_add(1, Ordering::Relaxed) >= MAX_WORKERS {
-            self.workers.fetch_sub(1, Ordering::Relaxed);
+        // Reserve the worker under the same lock as the idle shutdown decision.
+        let mut activity = self.activity.lock().unwrap();
+        if self.is_stopping() {
+            return;
+        }
+        if activity.workers >= MAX_WORKERS {
+            drop(activity);
             if !self.rejecting.swap(true, Ordering::AcqRel) {
                 let host = self.clone();
                 if thread::Builder::new()
@@ -264,22 +293,17 @@ impl Host {
             }
             return;
         }
-        let host = self.clone();
+        activity.workers += 1;
+        drop(activity);
+        let worker = Worker(self.clone());
         let deadline = Instant::now() + LIMIT;
-        if thread::Builder::new()
-            .spawn(move || {
-                let _worker = Waiting(&host.workers);
-                let _ = host.serve(stream, deadline);
-            })
-            .is_err()
-        {
-            self.workers.fetch_sub(1, Ordering::Relaxed);
-        }
+        // A failed spawn drops the closure and releases its reservation too.
+        let _ = thread::Builder::new().spawn(move || worker.serve(stream, deadline));
     }
 
     fn serve(&self, mut stream: platform::ServerStream, deadline: Instant) -> Result<()> {
         platform::prepare_server(&stream)?;
-        let stopped = || self.stopping.load(Ordering::Acquire);
+        let stopped = || self.is_stopping();
         let transport = Request::until(deadline, stopped);
         let args = crate::ipc::receive_limited(
             &mut TimedIo {
@@ -326,6 +350,7 @@ impl Host {
         platform::finish_reply(&stream, &delivery)
     }
     fn reap(&self) {
+        let mut emptied = false;
         let candidates: Vec<_> = self
             .sessions
             .lock()
@@ -347,9 +372,56 @@ impl Host {
                     || slot.session.lock().unwrap().last.elapsed() >= Duration::from_secs(1800))
             {
                 sessions.remove(&root);
+                emptied = sessions.is_empty();
             }
             // The candidate holds the final Arc until after the map lock is released.
         }
+        if emptied {
+            self.activity.lock().unwrap().idle_since = Instant::now();
+        }
+    }
+    pub fn is_stopping(&self) -> bool {
+        self.stopping.load(Ordering::Acquire)
+    }
+    fn check_idle(&self, now: Instant) -> Option<Duration> {
+        let activity = self.activity.lock().unwrap();
+        if activity.workers != 0
+            || self.rejecting.load(Ordering::Acquire)
+            || !self.sessions.lock().unwrap().is_empty()
+        {
+            return None;
+        }
+        let remaining = (activity.idle_since + HOST_IDLE_TIMEOUT).saturating_duration_since(now);
+        if remaining.is_zero() {
+            self.stopping.store(true, Ordering::Release);
+        }
+        Some(remaining)
+    }
+    pub fn maintain(self: &Arc<Self>, wake_listener: impl FnOnce() + Send + 'static) -> Result<()> {
+        let weak = Arc::downgrade(self);
+        thread::Builder::new().spawn(move || {
+            let mut next_reap = Instant::now() + REAP_INTERVAL;
+            while let Some(host) = weak.upgrade() {
+                let now = Instant::now();
+                if now >= next_reap {
+                    host.reap();
+                    next_reap = Instant::now() + REAP_INTERVAL;
+                }
+                let now = Instant::now();
+                let until_reap = next_reap.saturating_duration_since(now);
+                let wait = match host.check_idle(now) {
+                    Some(Duration::ZERO) => {
+                        wake_listener();
+                        return;
+                    }
+                    Some(remaining) => remaining.min(until_reap),
+                    None => until_reap,
+                };
+                drop(host);
+                thread::sleep(wait);
+            }
+        })?;
+        Ok(())
     }
     pub fn shutdown(&self) {
         self.stopping.store(true, Ordering::Release);
@@ -361,17 +433,6 @@ impl Host {
 }
 pub fn run() -> Result<()> {
     let host = Arc::new(Host::default());
-    let h = Arc::downgrade(&host);
-    thread::spawn(move || {
-        loop {
-            thread::sleep(Duration::from_secs(60));
-            if let Some(host) = h.upgrade() {
-                host.reap()
-            } else {
-                break;
-            }
-        }
-    });
     let result = platform::listen(&host);
     host.shutdown();
     result
@@ -384,7 +445,7 @@ mod tests {
     #[test]
     fn busy_host_rejects_without_allocating_another_worker() {
         let host = Arc::new(Host::default());
-        host.workers.store(MAX_WORKERS, Ordering::Relaxed);
+        host.activity.lock().unwrap().workers = MAX_WORKERS;
         let (mut client, server) = std::os::unix::net::UnixStream::pair().unwrap();
         let listener = host.clone();
         let thread = thread::spawn(move || listener.accept(server));
@@ -397,7 +458,7 @@ mod tests {
         );
         drop(client);
         thread.join().unwrap();
-        assert_eq!(host.workers.load(Ordering::Relaxed), MAX_WORKERS);
+        assert_eq!(host.activity.lock().unwrap().workers, MAX_WORKERS);
     }
     #[cfg(unix)]
     #[test]
@@ -439,5 +500,35 @@ mod tests {
         drop(session);
         host.reap();
         assert!(host.sessions.lock().unwrap().is_empty());
+    }
+
+    #[test]
+    fn idle_host_waits_for_the_last_request_and_workspace() {
+        let host = Arc::new(Host::default());
+        let start = host.activity.lock().unwrap().idle_since;
+        assert_eq!(host.check_idle(start), Some(HOST_IDLE_TIMEOUT));
+        let deadline = start + HOST_IDLE_TIMEOUT;
+
+        host.activity.lock().unwrap().workers = 1;
+        let worker = Worker(host.clone());
+        assert_eq!(host.check_idle(deadline), None);
+        drop(worker);
+        let request_finished = host.activity.lock().unwrap().idle_since;
+        assert_eq!(host.check_idle(request_finished), Some(HOST_IDLE_TIMEOUT));
+
+        host.sessions.lock().unwrap().insert(
+            ("removed-project".into(), Default::default()),
+            Arc::new(Slot::default()),
+        );
+        assert_eq!(host.check_idle(request_finished + HOST_IDLE_TIMEOUT), None);
+        host.reap();
+        let workspace_removed = host.activity.lock().unwrap().idle_since;
+        assert_eq!(host.check_idle(workspace_removed), Some(HOST_IDLE_TIMEOUT));
+        assert!(!host.is_stopping());
+        assert_eq!(
+            host.check_idle(workspace_removed + HOST_IDLE_TIMEOUT),
+            Some(Duration::ZERO)
+        );
+        assert!(host.is_stopping());
     }
 }

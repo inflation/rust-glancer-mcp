@@ -1,12 +1,14 @@
 //! Literal Rust source edges. Expansion by procedural macros and build scripts belongs to rustc.
-use crate::{cargo_targets, request::Request};
+use std::collections::BTreeSet;
+use std::path::{Path, PathBuf};
+use std::process::Command;
+
 use anyhow::Result;
-use std::{
-    collections::BTreeSet,
-    path::{Path, PathBuf},
-    process::Command,
-};
-use syn::{Expr, Lit, Meta, Token, punctuated::Punctuated};
+use syn::punctuated::Punctuated;
+use syn::{Expr, Lit, Meta, Token};
+
+use crate::cargo_targets;
+use crate::request::Request;
 
 fn configured_flags(
     root: &Path,
@@ -14,11 +16,11 @@ fn configured_flags(
     rustc: &std::ffi::OsStr,
     target: &str,
     cfg: &BTreeSet<String>,
+    configs: &[(PathBuf, toml::Table)],
 ) -> Result<Vec<String>> {
-    let configs = cargo_targets::configs(root, ctx)?;
     let mut triple = target.to_owned();
     if target == "host-tuple"
-        && (configs.iter().any(|c| c.contains_key("target"))
+        && (configs.iter().any(|(_, c)| c.contains_key("target"))
             || ctx
                 .analysis
                 .keys()
@@ -43,7 +45,7 @@ fn configured_flags(
     }
     let mut by_target = std::collections::BTreeMap::<String, Vec<String>>::new();
     let mut build = Vec::new();
-    for config in configs.iter().rev() {
+    for (_, config) in configs.iter().rev() {
         if let Some(v) = config.get("build").and_then(|v| v.get("rustflags")) {
             merge(&mut build, v);
         }
@@ -88,30 +90,59 @@ fn configured_flags(
 #[derive(Default)]
 pub(super) struct Configuration {
     platforms: Vec<BTreeSet<String>>,
+    host: Option<Vec<BTreeSet<String>>>,
 }
 
 impl Configuration {
-    pub(super) fn load(root: &Path, ctx: &Request<'_>) -> Result<Self> {
-        let mut platforms = Vec::new();
-        for target in cargo_targets::configured(root, ctx)? {
-            let mut cmd = Command::new(
-                ctx.analysis
-                    .get("RUSTC")
-                    .map_or(std::ffi::OsStr::new("rustc"), |s| s.as_os_str()),
-            );
+    pub(super) fn load(root: &Path, ctx: &Request<'_>, has_host_targets: bool) -> Result<Self> {
+        let configs = cargo_targets::configs(root, ctx)?;
+        let compiler = ctx
+            .analysis
+            .get("RUSTC")
+            .or_else(|| ctx.analysis.get("CARGO_BUILD_RUSTC"))
+            .map(PathBuf::from)
+            .or_else(|| {
+                configs.iter().find_map(|(file, config)| {
+                    let path = Path::new(config.get("build")?.get("rustc")?.as_str()?);
+                    Some(if path.is_relative() && path.components().count() > 1 {
+                        file.parent()?.parent()?.join(path)
+                    } else {
+                        path.to_owned()
+                    })
+                })
+            })
+            .unwrap_or_else(|| "rustc".into());
+        let compiler = if compiler.is_relative() && compiler.components().count() > 1 {
+            root.join(compiler)
+        } else {
+            compiler
+        };
+        let mut targets = cargo_targets::explicit_targets(&configs, ctx);
+        let explicit_target = !targets.is_empty();
+        if !explicit_target {
+            targets.push("host-tuple".into());
+        }
+        let mut result = Self::default();
+        // With an explicit Cargo target, host tools do not inherit its rustflags.
+        let probes = targets
+            .into_iter()
+            .map(|target| (target, false))
+            .chain((has_host_targets && explicit_target).then(|| ("host-tuple".into(), true)));
+        for (target, host) in probes {
+            let mut cmd = Command::new(&compiler);
             ctx.configure(&mut cmd);
             cmd.current_dir(root).args(["--print", "cfg"]);
             if target != "host-tuple" {
                 cmd.args(["--target", &target]);
             }
-            if let Some(flags) = ctx.analysis.get("CARGO_ENCODED_RUSTFLAGS") {
+            if !host && let Some(flags) = ctx.analysis.get("CARGO_ENCODED_RUSTFLAGS") {
                 cmd.args(
                     flags
                         .to_string_lossy()
                         .split('\x1f')
                         .filter(|s| !s.is_empty()),
                 );
-            } else if let Some(flags) = ctx.analysis.get("RUSTFLAGS") {
+            } else if !host && let Some(flags) = ctx.analysis.get("RUSTFLAGS") {
                 cmd.args(flags.to_string_lossy().split_whitespace());
             }
             let read_cfg = |cmd: &mut Command| -> Result<BTreeSet<String>> {
@@ -127,19 +158,26 @@ impl Configuration {
                     .collect())
             };
             let mut cfg = read_cfg(&mut cmd)?;
-            if !ctx.analysis.contains_key("RUSTFLAGS")
+            if !host
+                && !ctx.analysis.contains_key("RUSTFLAGS")
                 && !ctx.analysis.contains_key("CARGO_ENCODED_RUSTFLAGS")
             {
-                let flags = configured_flags(root, ctx, cmd.get_program(), &target, &cfg)?;
+                let flags =
+                    configured_flags(root, ctx, cmd.get_program(), &target, &cfg, &configs)?;
                 if !flags.is_empty() {
                     cfg = read_cfg(cmd.args(flags))?;
                 }
             }
+            let platforms = if host {
+                result.host.get_or_insert_with(Vec::new)
+            } else {
+                &mut result.platforms
+            };
             platforms.push(cfg.clone());
             cfg.insert("test".into());
             platforms.push(cfg);
         }
-        Ok(Self { platforms })
+        Ok(result)
     }
 
     pub(super) fn children(
@@ -147,6 +185,7 @@ impl Configuration {
         source: &str,
         file: &Path,
         base: &Path,
+        host: bool,
         features: &BTreeSet<String>,
     ) -> Option<Vec<(PathBuf, PathBuf)>> {
         let syntax = syn::parse_file(source);
@@ -159,7 +198,12 @@ impl Configuration {
             return None;
         }
         let mut paths = BTreeSet::new();
-        for platform in &self.platforms {
+        let platforms = if host {
+            self.host.as_ref().unwrap_or(&self.platforms)
+        } else {
+            &self.platforms
+        };
+        for platform in platforms {
             let mut visitor = SourceVisitor {
                 platform,
                 features,

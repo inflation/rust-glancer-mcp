@@ -13,10 +13,12 @@ mod platform;
 mod platform;
 mod request;
 mod sources;
+mod watch;
 mod workspace;
+use std::env;
+
 use anyhow::{Context, Result, bail};
 use serde_json::json;
-use std::env;
 mod mcp;
 fn help() {
     println!(
