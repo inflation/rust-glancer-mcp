@@ -302,8 +302,10 @@ pub fn spawn_engine(cmd: &mut Command) -> Result<(Child, ProcessGroup)> {
         return Err(io::Error::last_os_error().into());
     }
     // Keep the primary thread suspended until descendants will inherit the job.
+    // The detached host has no console to inherit. Redirecting stdio alone
+    // still lets Windows open a terminal for each helper or language server.
     let mut child = cmd
-        .creation_flags(CREATE_SUSPENDED)
+        .creation_flags(CREATE_SUSPENDED | CREATE_NO_WINDOW)
         .spawn()
         .context("start suspended child")?;
     if let Err(err) = attach_and_resume(&child, raw) {
